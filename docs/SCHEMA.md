@@ -58,6 +58,7 @@ and bumping one never bumps another.
 | `REGISTRY_SCHEMA_VERSION` | `1` | `research/locales.py:REGISTRY_SCHEMA_VERSION` | The `schema_version` the locale registry (`config/locales.yaml`, M1-356) must declare. Not hashed into anything: a lens run records the registry file's own sha256. |
 | `ARM_SPEC_SCHEMA_VERSION` | `1.0.0` | `experiment/spec.py:ARM_SPEC_SCHEMA_VERSION` | The `spec_schema_version` a replay arm spec (M5-806) must declare. Part of the hashed spec, so it is inside every `arm_sha256`. |
 | `EXPERIMENT_STORE_SCHEMA_VERSION` | `1` | `experiment/arm_store.py:EXPERIMENT_STORE_SCHEMA_VERSION` | The experiment store's own schema (M5-806), recorded in its `experiment_schema` table with the checksum of `experiment/store_schema_001.sql`. A separate file from the ledger, never migrated by `init-ledger`; see [Experiment store](#experiment-store-experiment_store_schema_version-1). |
+| `PAIRED_REPORT_SCHEMA_VERSION` | `1` | `experiment/paired.py:PAIRED_REPORT_SCHEMA_VERSION` | The paired arm report contract below (M5-805): `pairs.jsonl`, `paired.json` and their manifest. |
 
 The prompt's own version (the H1 of the prompt file) and each score's
 `implementation_version` are data, stored per row, not constants: see
@@ -760,3 +761,234 @@ priced client's journal under the owner's reading of AC7 (2026-11-17), and no ac
 or confirmation kind can be written to it. Raw artifacts and spend witnesses go under
 `<store>-files/`; the store must not be in the live ledger's directory, where its witnesses would
 reach the live `.posting-guard` that `check_storage` reads.
+
+## Paired report contract (`PAIRED_REPORT_SCHEMA_VERSION` 1)
+
+`whiskeyjack-bot experiment report --ledger L --store S [--store-b S2] --arm-a A --arm-b B
+--config C --output DIR` and `whiskeyjack-bot experiment report-shadow --ledger L --config C
+--output DIR` (`experiment/paired_read.py:write_replay_report`,
+`experiment/paired_read.py:write_shadow_report`; M5-805, D62, D65). Two arms on the same
+resolved questions, in Metaculus spot peer points.
+
+- **The measure.** For each question, B minus A: the mean of B's sample local log scores minus
+  the mean of A's, times 100 for binary and multiple choice and 50 for numeric and discrete
+  (`experiment/paired.py:POINTS_PER_NAT`). For two of this account's forecasts on one question
+  that is exactly the difference in spot peer score, because the other forecasters cancel. A is
+  the control. Brier (binary and multiple choice) is secondary and lower is better.
+- **Two sources.** `replay`: two arms in experiment stores, the comparison D62 defines.
+  `shadow`: the live control against its `shadow_forecasts` row. That is **not** a D62
+  comparison (the control is the stored live forecast, not a re-run, and the prompt and the
+  evidence both differ), so it carries `d62_comparison: false` and its `confounds`, and its
+  verdict attributes nothing to the lens. It also carries the `lens` block (AC6).
+- **Population.** The arms' control records, each re-read through the ledger's verified
+  reader, restricted to the population replay arms draw from (`experiment/population.py:population`:
+  the latest posted version of each question outside `report.py:TEST_TOURNAMENTS`, latest
+  observation resolved). Only **complete sample sets** are compared: every sample index of both
+  arms must be a forecast. Every other question is a `pairs.jsonl` row with `included: false`
+  and each reason, by side.
+- **Refused, never excluded,** when the inputs are not what they claim: a control the ledger
+  does not hold or whose hash disagrees, an arm record about another question, a sample index
+  beyond the spec, an arm generated under settings other than `--config`'s, or a forecast that
+  cannot be scored. Numeric and discrete CDFs are rebuilt from the stored percentiles under the
+  configuration's numeric calibration.
+- **The interval** is a 95 percent percentile bootstrap over posts (a group's subquestions are
+  not independent), 10,000 resamples, each statistic the drawn posts' summed differences over
+  the questions drawn. Randomness is `shake_256` over a constant seed, the table and the
+  resample index, so it is the same on any machine; each question-type table resamples its own
+  posts. Swapping A and B negates the estimate and the interval exactly.
+- **What is claimed.** A difference is claimed only when the interval excludes zero **and** the
+  table has at least `report.py:SMALL_SAMPLE_THRESHOLD` posts. The sign test is exact and
+  two-sided, by post, with the by-question test beside it marked as ignoring clustering.
+- **Derived and replayable.** The ledger and the stores are opened read-only (`mode=ro`), each
+  read in one snapshot. No file carries a timestamp or a path, so a second run on the same
+  inputs is byte-identical. Files: `pairs.jsonl`, `paired.json`, then the manifest, written
+  last; nothing is overwritten. No document text or title appears.
+
+Paths below use `[]` for an array element.
+
+### Paired `pairs.jsonl`
+
+One row per control question in either arm, ordered by `control_record_id`.
+
+| Field | Definition |
+| --- | --- |
+| `control_record_id` | The control forecast record. |
+| `included` | Whether the question entered the comparison. |
+| `exclusions` | Why it did not; empty when included. |
+| `exclusions[].side` | `a`, `b`, or `both` (the question itself). |
+| `exclusions[].reason` | `experiment/paired.py:Exclusion`: `not_in_population`, `only_in_a`, `only_in_b`, `sample_missing`, `generation_failed`, `outcome_unknown`, `shadow_duplicate`, `shadow_no_lens_evidence`, `shadow_generation_failed`, `shadow_attempt_failed`. |
+| `control_forecast_sha256` | The control's `forecast_sha256`, recomputed; null when excluded. |
+| `observation_sha256` | The latest resolution observation scored against; null when excluded. |
+| `question_id` | The question; null when excluded. |
+| `post_id` | The post, the bootstrap's cluster; null when excluded. |
+| `question_type` | The control's type, or null if the control was not read. |
+| `difference_points` | B minus A in spot peer points; null when excluded. |
+| `a` | Arm A's scored samples, in index order; empty when excluded. |
+| `a[].sample_index` | The sample's index within the arm. |
+| `a[].sample_id` | The stored row scored: an `arm_samples.sample_id`, a `shadow_forecasts.shadow_forecast_id`, or the control's own record id. |
+| `a[].forecast_sha256` | The scored record's `forecast_sha256`, recomputed. |
+| `a[].log_score` | Natural log of the probability (or the mass) put on the outcome. |
+| `a[].brier` | Brier score; null for numeric and discrete. |
+| `a[].probability_yes` | The binary probability; null for other types. |
+| `b` | Arm B's scored samples, as `a`. |
+| `b[].sample_index` | As `a[].sample_index`. |
+| `b[].sample_id` | As `a[].sample_id`. |
+| `b[].forecast_sha256` | As `a[].forecast_sha256`. |
+| `b[].log_score` | As `a[].log_score`. |
+| `b[].brier` | As `a[].brier`. |
+| `b[].probability_yes` | As `a[].probability_yes`. |
+
+### Paired `paired.json`
+
+| Field | Definition |
+| --- | --- |
+| `paired_report_schema_version` | `PAIRED_REPORT_SCHEMA_VERSION`. |
+| `ledger_schema_version` | The ledger schema version read. |
+| `source` | `replay` or `shadow`. |
+| `d62_comparison` | True for `replay` only. |
+| `confounds` | Empty for `replay`; for `shadow`, `control_not_rerun`, `prompt`, `evidence`. |
+| `arms` | Side A, then side B. |
+| `arms[].side` | `a` or `b`. |
+| `arms[].label` | The arm spec's name, or the shadow pair's fixed labels. |
+| `arms[].arm_id` | The arm's sha256, or `forecast_records` / `shadow_forecasts`. |
+| `arms[].source` | `experiment_store` or `live_ledger`. |
+| `arms[].samples_per_question` | The spec's `samples`; 1 for the shadow pair. |
+| `arms[].prompt_sha256` | The arm's prompt digest; null when its forecasts used more than one. |
+| `arms[].settings_sha256` | The arm's generation-settings digest; null for the shadow pair. |
+| `arms[].reported_models` | Distinct model identities reported for the arm's samples. |
+| `method` | How the numbers were computed. |
+| `method.metric` | `local log score`. |
+| `method.unit` | `spot peer points`. |
+| `method.difference` | `b minus a`. |
+| `method.points_per_nat` | Points per nat, by question type. |
+| `method.points_per_nat[].question_type` | A question type. |
+| `method.points_per_nat[].points` | 100 or 50. |
+| `method.complete_sample_sets_only` | Always true. |
+| `method.bootstrap` | The interval's method. |
+| `method.bootstrap.cluster` | `post_id`. |
+| `method.bootstrap.resamples` | 10,000. |
+| `method.bootstrap.seed` | The constant seed. |
+| `method.bootstrap.level` | 0.95. |
+| `method.bootstrap.statistic` | The ratio estimator, in words. |
+| `method.bootstrap.randomness` | The hash construction, in words. |
+| `method.small_sample_threshold` | 30. |
+| `population` | Who entered. |
+| `population.paired_questions` | Questions compared. |
+| `population.paired_posts` | Distinct posts among them. |
+| `population.excluded_questions` | Questions in either arm that were not compared. |
+| `population.exclusions` | One row per (side, reason) that occurs. |
+| `population.exclusions[].side` | As `exclusions[].side`. |
+| `population.exclusions[].reason` | As `exclusions[].reason`. |
+| `population.exclusions[].questions` | Questions excluded for it. |
+| `pairs_sha256` | Digest of `pairs.jsonl`. |
+| `warnings` | Ways the two arms differ beyond what is compared. |
+| `warnings[].code` | `prompts_differ`, `settings_differ` or `reported_models_differ`. |
+| `warnings[].text` | The warning in words. |
+| `overall` | The table over every paired question; null when none. |
+| `overall.n_questions` | Questions. |
+| `overall.n_posts` | Posts. |
+| `overall.small_sample` | Fewer posts than the threshold. |
+| `overall.mean_difference_points` | The estimate: mean B minus A per question. |
+| `overall.interval_points` | The 95 percent interval. |
+| `overall.interval_points.lower` | Its lower end. |
+| `overall.interval_points.upper` | Its upper end. |
+| `overall.interval_excludes_zero` | Whether it excludes zero. |
+| `overall.mean_log_score_a` | Arm A's mean log score, in nats (the baseline a reader needs). |
+| `overall.mean_log_score_b` | Arm B's. |
+| `overall.verdict` | `b_scores_higher`, `b_scores_lower` or `no_difference_claimed`. |
+| `by_question_type` | The same table for each type present. |
+| `by_question_type[].question_type` | The type. |
+| `by_question_type[].n_questions` | As `overall`. |
+| `by_question_type[].n_posts` | As `overall`. |
+| `by_question_type[].small_sample` | As `overall`. |
+| `by_question_type[].mean_difference_points` | As `overall`. |
+| `by_question_type[].interval_points` | As `overall`. |
+| `by_question_type[].interval_points.lower` | As `overall`. |
+| `by_question_type[].interval_points.upper` | As `overall`. |
+| `by_question_type[].interval_excludes_zero` | As `overall`. |
+| `by_question_type[].mean_log_score_a` | As `overall`. |
+| `by_question_type[].mean_log_score_b` | As `overall`. |
+| `by_question_type[].verdict` | As `overall`. |
+| `sign_test` | Exact two-sided sign tests; null when nothing is paired. |
+| `sign_test.by_post` | On each post's summed difference: the primary test. |
+| `sign_test.by_post.positive` | Posts above zero. |
+| `sign_test.by_post.negative` | Posts below zero. |
+| `sign_test.by_post.ties_dropped` | Posts exactly at zero. |
+| `sign_test.by_post.p_value_two_sided` | The exact p-value. |
+| `sign_test.by_question` | On each question's difference. |
+| `sign_test.by_question.positive` | As `by_post`. |
+| `sign_test.by_question.negative` | As `by_post`. |
+| `sign_test.by_question.ties_dropped` | As `by_post`. |
+| `sign_test.by_question.p_value_two_sided` | As `by_post`. |
+| `sign_test.by_question.ignores_clustering` | Always true. |
+| `brier` | The secondary measure; null without binary or multiple-choice pairs. |
+| `brier.question_types` | `binary`, `multiple_choice`. |
+| `brier.n_questions` | Questions it covers. |
+| `brier.mean_difference` | Mean B minus A Brier score. |
+| `brier.difference` | `b minus a`. |
+| `brier.lower_is_better` | Always true. |
+| `noise_floor` | For each arm with at least two samples: the within-question spread. |
+| `noise_floor[].side` | The arm. |
+| `noise_floor[].sd_points` | Square root of the mean within-question sample variance, in points. |
+| `noise_floor[].by_question_type` | The same, by type. |
+| `noise_floor[].by_question_type[].question_type` | The type. |
+| `noise_floor[].by_question_type[].n_questions` | Questions. |
+| `noise_floor[].by_question_type[].sd_points` | As `noise_floor[].sd_points`. |
+| `calibration` | Binary paired questions, one point per sample, in the attribution report's bins. |
+| `calibration[].side` | The arm. |
+| `calibration[].n_questions` | Binary questions paired. |
+| `calibration[].n_samples` | Points binned. |
+| `calibration[].n` | As `n_samples` (the attribution report's field). |
+| `calibration[].small_sample` | Fewer points than the threshold. |
+| `calibration[].bins` | The ten bins. |
+| `calibration[].bins[].lower` | Bin's lower edge. |
+| `calibration[].bins[].upper` | Bin's upper edge. |
+| `calibration[].bins[].n` | Points in the bin. |
+| `calibration[].bins[].mean_forecast` | Their mean probability; null when empty. |
+| `calibration[].bins[].observed_frequency` | Share resolving yes; null when empty. |
+| `calibration[].bins[].small_sample` | Fewer points than the threshold. |
+| `cost` | Spend per arm. |
+| `cost[].side` | The arm. |
+| `cost[].all_samples` | Every stored sample of the arm. |
+| `cost[].all_cost_microusd` | Their known cost, in micro-USD. |
+| `cost[].all_cost_unknown_samples` | Samples with no known cost. |
+| `cost[].held_microusd` | Reserved and not settled. |
+| `cost[].paired_samples` | Samples of the paired questions. |
+| `cost[].paired_cost_microusd` | Their known cost. |
+| `cost[].paired_cost_unknown_samples` | Of those, samples with no known cost. |
+| `verdict` | The overall verdict. |
+| `verdict.code` | As `overall.verdict`. |
+| `verdict.text` | In words; for the shadow pair it also says nothing is attributed to the lens. |
+| `lens` | The shadow pair's AC6 facts, over its paired questions; absent for `replay`. |
+| `lens.counts_what` | That these count what the lens collected, not what the shadow's model was shown. |
+| `lens.paired_questions` | Lens checkpoints summarized. |
+| `lens.lens_documents` | Documents the lens collected. |
+| `lens.origins` | By publisher origin relative to the targeted locale. |
+| `lens.origins[].origin` | `local`, `external`, `unclassified` or `no_locale_row`. |
+| `lens.origins[].documents` | Documents. |
+| `lens.overlap` | By overlap class against the baseline (`research/overlap.py:OverlapClass`). |
+| `lens.overlap[].overlap_class` | The class. |
+| `lens.overlap[].documents` | Documents. |
+| `lens.reports` | Syndication clusters among the lens documents. |
+| `lens.independent_reports` | Clusters the baseline held no copy of. |
+| `lens.local_independent_reports` | Of those, clusters with a local publisher: local-publisher reports gained. |
+| `lens.questions_gaining_a_local_report` | Questions with at least one. |
+| `lens.lens_cost_usd_floor` | The lens's known cost; a floor when some calls' cost is unknown. |
+| `lens.lens_cost_unknown_calls` | Calls whose cost is unknown. |
+
+### Paired `manifest.json`
+
+| Field | Definition |
+| --- | --- |
+| `paired_report_schema_version` | `PAIRED_REPORT_SCHEMA_VERSION`. |
+| `ledger_schema_version` | The ledger schema version read. |
+| `experiment_store_schema_version` | `EXPERIMENT_STORE_SCHEMA_VERSION` for `replay`; null for `shadow`. |
+| `source` | `replay` or `shadow`. |
+| `arms` | Side A, then side B. |
+| `arms[].side` | `a` or `b`. |
+| `arms[].arm_id` | As in `paired.json`. |
+| `arms[].samples_sha256` | Digest of the rows the arm was read from (sample ids, controls, indices, outcomes and record hashes), so a manifest names its inputs. |
+| `files` | The two data files, in write order. No timestamp: the manifest too is byte-identical on a rerun. |
+| `files[].name` | File name. |
+| `files[].rows` | Lines in `pairs.jsonl`; 1 for `paired.json`. |
+| `files[].sha256` | Digest of the file's bytes. |

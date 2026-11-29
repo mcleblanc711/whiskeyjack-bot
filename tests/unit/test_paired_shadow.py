@@ -21,7 +21,15 @@ from typing import Any
 import pytest
 from score_rows import resolve
 from test_local_lens_worker import ExaTransport, _build, _poll  # type: ignore[import-not-found]
-from test_paired_report import CONTROLS, _seed  # type: ignore[import-not-found]
+from test_paired_report import (  # type: ignore[import-not-found]
+    CONTROLS,
+    _seed,
+    report,
+    template,  # noqa: F401 -- a fixture, used by `world`
+    two_arms,  # noqa: F401 -- a fixture
+    world,  # noqa: F401 -- a fixture
+)
+from test_schema_doc import _field_rows, _paths, _section  # type: ignore[import-not-found]
 from test_shadow_forecast import SHADOW_ON  # type: ignore[import-not-found]
 
 from whiskeyjack_bot.experiment.errors import ExperimentError
@@ -179,3 +187,28 @@ def test_a_lens_checkpoint_id_that_names_no_checkpoint_is_refused(shadow: Any) -
             summarize_checkpoint(live, "zqx-not-a-checkpoint")
     finally:
         live.close()
+
+
+def test_the_documented_paired_fields_are_what_the_two_sources_write_and_nothing_else(
+    shadow: Any,
+    tmp_path: Path,
+    world: Any,  # noqa: F811 -- the fixture imported above
+    two_arms: Any,  # noqa: F811 -- the fixture imported above
+) -> None:
+    """``docs/SCHEMA.md``'s three paired tables are a total partition of what is written.
+
+    The two sources between them write every documented path: replay adds the noise floor and
+    exclusions, shadow adds ``lens`` and the warnings. Each file's observed paths must be a
+    subset of its table, and their union must be the whole table.
+    """
+    case, _ = shadow
+    paired_shadow, pairs_shadow = _report(case, tmp_path)
+    manifest_shadow = json.loads((tmp_path / "shadow-out" / "manifest.json").read_text())
+    paired_replay, pairs_replay, manifest_replay, _ = report(world, *two_arms)
+    observed = {
+        "Paired `pairs.jsonl`": set().union(*(_paths(row) for row in pairs_replay + pairs_shadow)),
+        "Paired `paired.json`": _paths(paired_replay) | _paths(paired_shadow),
+        "Paired `manifest.json`": _paths(manifest_replay) | _paths(manifest_shadow),
+    }
+    for heading, paths in observed.items():
+        assert _field_rows(_section(heading)) == paths, heading
