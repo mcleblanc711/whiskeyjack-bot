@@ -620,6 +620,11 @@ a test, and all four were confirmed killed on re-run:
   compared the block with the harness checkpoint's own summary, but that checkpoint gains no
   local report, so 0 = 0 under the mutant. The vacuous-property class again
   (`docs/LESSONS.md`); killed by summing two summaries with different non-zero counts.
+  That kill was itself **false** at first: the new test's helper took a `local` parameter and
+  was called with an `origin` keyword `local=3`, so it raised `TypeError` with or without the
+  mutant, and the mutation run counted the error as a kill. The full gate caught it. Fixed, and
+  the mutant re-run: it now fails on `assert 0 == 2`. A kill only counts if the test passes on
+  the real code first.
 
 Every killing test is named in the run's output; the guards each refusal test targets are all on
 the list (settings, control hash, same question, population, index, selection, outcome-unknown,

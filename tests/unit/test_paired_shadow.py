@@ -276,7 +276,7 @@ def test_the_lens_block_sums_its_checkpoints_with_nonzero_local_gains() -> None:
     from whiskeyjack_bot.experiment.paired_read import _lens_block
     from whiskeyjack_bot.research.lens_report import QuestionLens
 
-    def lens(local: int, independent: int, cost: float, unknown: int, **origins: int) -> Any:
+    def lens(gained: int, independent: int, cost: float, unknown: int, **origins: int) -> Any:
         return QuestionLens(
             question_id=1,
             at="",
@@ -292,7 +292,7 @@ def test_the_lens_block_sums_its_checkpoints_with_nonzero_local_gains() -> None:
             overlap={"novel": sum(origins.values())},
             reports=independent + 1,
             independent_reports=independent,
-            local_independent_reports=local,
+            local_independent_reports=gained,
         )
 
     block = _lens_block([lens(2, 3, 0.25, 0, local=3, external=1), lens(0, 1, 0.5, 1, local=1)])

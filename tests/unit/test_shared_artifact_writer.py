@@ -48,6 +48,7 @@ import pytest
 from whiskeyjack_bot import artifacts as shared
 from whiskeyjack_bot import submission_gateway
 from whiskeyjack_bot.artifacts import ArtifactError, write_new_file
+from whiskeyjack_bot.experiment.errors import ExperimentError
 from whiskeyjack_bot.export import ExportError
 from whiskeyjack_bot.notify import NotifyError
 from whiskeyjack_bot.report import ReportError
@@ -456,6 +457,7 @@ def test_a_surrogateescape_root_still_writes(tmp_path: Path) -> None:
 _CALLER_ERRORS = {
     "ArtifactError": ArtifactError,
     "GatewayError": GatewayError,
+    "ExperimentError": ExperimentError,
     "ExportError": ExportError,
     "NotifyError": NotifyError,
     "ReportError": ReportError,
