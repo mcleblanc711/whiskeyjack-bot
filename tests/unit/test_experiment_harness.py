@@ -1115,7 +1115,6 @@ def test_a_spec_whose_prompt_path_is_unusable_exits_2_with_no_traceback(
     assert not _store(tmp_path).exists()
 
 
-
 def test_a_testing_area_record_never_enters_a_replay_arm(
     case: LiveCase, live: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
