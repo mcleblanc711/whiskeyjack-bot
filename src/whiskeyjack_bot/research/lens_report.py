@@ -207,6 +207,39 @@ def _summarize(conn: sqlite3.Connection, event: dict[str, Any]) -> QuestionLens:
     )
 
 
+def summarize_checkpoint(conn: sqlite3.Connection, event_id: str) -> QuestionLens:
+    """Summarize the one lens checkpoint whose journal ``event_id`` is given (M5-805).
+
+    A shadow forecast names the checkpoint whose runs it read (``local_lens_checkpoint_id``);
+    the paired report reads that checkpoint's summary for AC6. Refuses an id that names no
+    ``local_lens_checkpoint`` event. Raises :class:`LensReportError`.
+    """
+    if not isinstance(conn, sqlite3.Connection):
+        raise LensReportError("conn must be a sqlite3.Connection")
+    if type(event_id) is not str:
+        raise LensReportError("a lens checkpoint is named by its event id as text")
+    try:
+        row = conn.execute(
+            "SELECT data FROM tournament_events WHERE kind = 'local_lens_checkpoint' "
+            "AND event_id = ?",
+            (event_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        raise LensReportError("the ledger could not be read (detail withheld)") from None
+    if row is None:
+        raise LensReportError("no lens checkpoint has that event id")
+    try:
+        event = json.loads(row[0])
+    except (TypeError, ValueError, RecursionError):
+        raise LensReportError("a lens checkpoint is not valid JSON") from None
+    if not isinstance(event, dict):
+        raise LensReportError("a lens checkpoint is not a JSON object")
+    try:
+        return _summarize(conn, event)
+    except StoreError as exc:
+        raise LensReportError(f"stored research could not be read: {exc}") from None
+
+
 def lens_report(conn: sqlite3.Connection) -> LensReport:
     """Summarize every lens checkpoint; raises :class:`LensReportError`."""
     if not isinstance(conn, sqlite3.Connection):

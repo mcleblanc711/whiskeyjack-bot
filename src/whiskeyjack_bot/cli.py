@@ -462,6 +462,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="select records and run the fidelity gate only: no store, no client, no spend",
     )
+    experiment_report = experiment_commands.add_parser(
+        "report",
+        help=(
+            "the paired report of two replay arms on the same resolved questions (M5-805): "
+            "read-only, spends nothing, writes pairs.jsonl, paired.json and manifest.json"
+        ),
+    )
+    experiment_report.add_argument(
+        "--ledger", required=True, type=Path, help="the live ledger, opened read-only"
+    )
+    experiment_report.add_argument(
+        "--store", required=True, type=Path, help="the experiment store holding arm A"
+    )
+    experiment_report.add_argument(
+        "--store-b", type=Path, help="the store holding arm B, if not the same store"
+    )
+    experiment_report.add_argument(
+        "--arm-a", required=True, help="arm A's sha256: the control the difference is taken from"
+    )
+    experiment_report.add_argument("--arm-b", required=True, help="arm B's sha256")
+    experiment_report.add_argument("--config", required=True, type=Path)
+    experiment_report.add_argument(
+        "--output", required=True, type=Path, help="a new directory for the report's files"
+    )
+    experiment_shadow = experiment_commands.add_parser(
+        "report-shadow",
+        help=(
+            "the paired report of each live control against its shadow lens forecast "
+            "(M1-359, M5-805); not a D62 comparison, and labelled so"
+        ),
+    )
+    experiment_shadow.add_argument(
+        "--ledger", required=True, type=Path, help="the live ledger, opened read-only"
+    )
+    experiment_shadow.add_argument("--config", required=True, type=Path)
+    experiment_shadow.add_argument(
+        "--output", required=True, type=Path, help="a new directory for the report's files"
+    )
     return parser
 
 
@@ -2284,6 +2322,60 @@ def _run_tournament(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_paired_report(args: argparse.Namespace) -> int:
+    """Write the paired arm report (M5-805): read-only over the ledger and the stores.
+
+    Prints counts, the verdict and the overall estimate; every per-question number is in the
+    files, each citing the stored row it came from. Spends nothing and makes no network call.
+    """
+    from whiskeyjack_bot.config import ConfigError
+    from whiskeyjack_bot.env_verify import EXIT_CONFIG_INVALID, EXIT_ENV_MISSING, EXIT_OK
+    from whiskeyjack_bot.experiment.errors import ExperimentError
+    from whiskeyjack_bot.experiment.paired_read import write_replay_report, write_shadow_report
+    from whiskeyjack_bot.research.allowlist import AllowlistError
+
+    try:
+        config = _load_verified_config(args.config)
+    except ConfigError as exc:
+        print(exc)
+        return EXIT_CONFIG_INVALID
+    except AllowlistError as exc:
+        print(exc)
+        return EXIT_ENV_MISSING if exc.is_filesystem_error else EXIT_CONFIG_INVALID
+    try:
+        if args.experiment_command == "report":
+            result = write_replay_report(
+                args.ledger,
+                args.output,
+                config=config,
+                store_a=args.store,
+                store_b=args.store_b,
+                arm_a=args.arm_a,
+                arm_b=args.arm_b,
+            )
+        else:
+            result = write_shadow_report(args.ledger, args.output, config=config)
+    except ExperimentError as exc:
+        print(f"refused: {exc}")
+        return EXIT_REFUSED
+    print(f"source:    {result.source}")
+    print(f"output:    {result.destination}")
+    print(
+        f"paired:    {result.paired_questions} questions on {result.paired_posts} posts "
+        f"({result.excluded_questions} excluded)"
+    )
+    for side, reason, count in result.exclusions:
+        print(f"  {count:>7} {reason} ({side})")
+    if result.mean_difference_points is not None and result.interval_points is not None:
+        low, high = result.interval_points
+        print(
+            f"b - a:     {result.mean_difference_points:+.2f} spot peer points per question, "
+            f"95% interval [{low:+.2f}, {high:+.2f}] (bootstrap by post)"
+        )
+    print(f"verdict:   {result.verdict}")
+    return EXIT_OK
+
+
 def _run_experiment(args: argparse.Namespace) -> int:
     """Run one replay arm (M5-806), or with ``--dry-run`` only select and gate its records.
 
@@ -2418,6 +2510,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "research":
         return _run_research(args)
     if args.command == "experiment":
+        if args.experiment_command in ("report", "report-shadow"):
+            return _run_paired_report(args)
         return _run_experiment(args)
     raise AssertionError(f"unhandled command: {args.command}")
 

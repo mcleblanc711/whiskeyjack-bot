@@ -56,7 +56,6 @@ from whiskeyjack_bot.experiment.arm_store import (
     append_arm_sample,
     begin_run,
     bind_arm,
-    canonical_json,
     completed_samples,
     finish_run,
     open_store,
@@ -71,6 +70,7 @@ from whiskeyjack_bot.experiment.fidelity import (
     journal_index,
     prompt_archive,
 )
+from whiskeyjack_bot.experiment.population import population, settings_sha256
 from whiskeyjack_bot.experiment.spec import (
     MAX_EXPERIMENT_CEILING_USD,
     LoadedArmSpec,
@@ -107,7 +107,7 @@ from whiskeyjack_bot.forecast.record import (
 from whiskeyjack_bot.forecast.store import mint_record_id
 from whiskeyjack_bot.ledger import LEDGER_SCHEMA_VERSION
 from whiskeyjack_bot.prompt import LoadedPrompt
-from whiskeyjack_bot.report import ReportError, classify, read_facts
+from whiskeyjack_bot.report import ReportError, read_facts
 from whiskeyjack_bot.research.packet import packet_sha256
 from whiskeyjack_bot.tournament_state import (
     Budget,
@@ -119,11 +119,6 @@ from whiskeyjack_bot.tournament_state import (
     series_spending,
     spending,
 )
-
-# The population an arm draws from (SOURCE-ALPHA "Data"): the attribution report's own rule --
-# the latest posted version of each question outside the test tournaments -- restricted to a
-# question whose latest resolution is a real one.
-_POPULATION_STATES: Final = frozenset({"scored", "resolved_unscored"})
 
 # The priced call's fixed timeout, as `tournament.run_once` requires it.
 _PRICED_TIMEOUT_SECONDS: Final = 120
@@ -207,25 +202,6 @@ def require_store_location(store_path: Path, live_path: Path, config: AppConfig)
         )
 
 
-def settings_sha256(config: AppConfig) -> str:
-    """The generation settings an arm binds to, beyond its spec.
-
-    Everything ``generate_forecast`` reads from configuration except what the spec already names
-    (model name, prompt) and what is not a setting (the credential variable's name): the model
-    call's bounds, the forecast bounds and output rules, the numeric calibration, and the
-    freshness window the fidelity gate rebuilds packets with.
-    """
-    model = config.model.model_dump(mode="json", exclude={"name", "api_key_env"})
-    forecast = config.forecast.model_dump(mode="json", exclude={"prompt_path", "prompt_version"})
-    payload = {
-        "model": model,
-        "forecast": forecast,
-        "numeric_calibration": config.numeric_calibration.model_dump(mode="json"),
-        "freshness_days_default": config.retrieval.freshness_days_default,
-    }
-    return hashlib.sha256(canonical_json(payload).encode("ascii")).hexdigest()
-
-
 def prepare_arm(
     loaded: LoadedArmSpec,
     config: AppConfig,
@@ -295,25 +271,6 @@ def build_arm_client(prepared: PreparedArm) -> PricedClient:
         return PricedClient(prepared.config, reasoning_effort=prepared.loaded.spec.reasoning_effort)
     except TournamentError:
         raise ExperimentError("the arm's priced client could not be built") from None
-
-
-def population(live: sqlite3.Connection) -> tuple[str, ...]:
-    """The control records an arm may draw from, in ``record_id`` (UUIDv7, time) order."""
-    try:
-        ids = [
-            str(row[0])
-            for row in live.execute(
-                "SELECT record_id FROM forecast_records ORDER BY record_id"
-            ).fetchall()
-        ]
-        rows = classify([read_facts(live, record_id) for record_id in ids])
-    except (ReportError, sqlite3.Error):
-        raise ExperimentError("cannot read the live ledger's population") from None
-    return tuple(
-        row.facts.record_id
-        for row in rows
-        if row.exclusion is None and row.state in _POPULATION_STATES
-    )
 
 
 def select(live: sqlite3.Connection, loaded: LoadedArmSpec) -> tuple[str, ...]:
