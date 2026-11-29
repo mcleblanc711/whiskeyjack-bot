@@ -588,3 +588,18 @@ live control's configuration at forecast time is not recorded beside it.
 - **The CDF rebuild matches the posted CDF today** (135 of 135). A change to `forecast/cdf.py`,
   the SDK pin or the numeric calibration would score old numeric arm samples differently than
   they were posted. The settings digest catches a calibration change; a code change would not.
+
+### The smoke pair, run end to end (owner OK, $5 ceiling, 2026-11-29)
+
+Arm B `smoke-a1-33125` (`4e9c136a…`, `no_research`) was run on exactly the 8 records of M5-806's
+smoke arm A `smoke-a0-33125` (`7c832cc2…`, identity), named by `record_ids` rather than `limit`,
+so the two cover the same questions. 8 of 8 passed the fidelity gate; 8 forecasts, **$0.89**
+(A cost $1.75). Both specs are committed under `experiments/arms/` and hash to the arms in the
+store.
+
+`experiment report` on the pair, twice: 8 questions on 8 posts, nothing excluded; B minus A
+**+10.38 points**, interval **[+1.39, +21.55]**; by post 6 positive, 1 negative, 1 tie
+(p = 0.125); verdict **`no_difference_claimed`**, because 8 posts is under the 30-post floor
+even though this interval excludes zero. That is the guard doing its job on a degenerate sample,
+not a finding about retrieval. Both runs' three files were byte-identical, and the store's sha256
+was unchanged.
