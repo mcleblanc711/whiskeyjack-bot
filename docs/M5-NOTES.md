@@ -603,3 +603,24 @@ store.
 even though this interval excludes zero. That is the guard doing its job on a degenerate sample,
 not a finding about retrieval. Both runs' three files were byte-identical, and the store's sha256
 was unchanged.
+
+### Mutation testing
+
+24 mutants over `paired.py`, `paired_read.py`, the shadow reader and the store opener, each run
+against the three M5-805 test files on a copy of the tree with a fresh bytecode prefix (the
+same-size, same-second `__pycache__` trap). **20 killed first time.** The four survivors each got
+a test, and all four were confirmed killed on re-run:
+
+- `noise_n` (divide by `n` instead of `n − 1`): the noise floor was exercised, never valued.
+  Now pinned at `100 ln 2 / √2` for samples at ln 0.5 and ln 0.25.
+- `brier_sign` (A minus B): now recomputed from each row's own Brier scores.
+- `shadow_duplicate` (check removed): 020 allows one shadow per lens *checkpoint*, so a second
+  checkpoint can carry a second shadow for one control; the test writes exactly that.
+- `lens_counts` (`local_independent_reports` zeroed): survived **twice**. The first new test
+  compared the block with the harness checkpoint's own summary, but that checkpoint gains no
+  local report, so 0 = 0 under the mutant. The vacuous-property class again
+  (`docs/LESSONS.md`); killed by summing two summaries with different non-zero counts.
+
+Every killing test is named in the run's output; the guards each refusal test targets are all on
+the list (settings, control hash, same question, population, index, selection, outcome-unknown,
+shadow hash, spec hash, `mode=ro`).

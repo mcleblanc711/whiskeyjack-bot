@@ -932,3 +932,58 @@ def test_the_report_loads_nothing_that_approves_posts_runs_or_retrieves(module: 
         "whiskeyjack_bot.research.orchestrate",
     }
     assert not loaded & forbidden, sorted(loaded & forbidden)
+
+
+# --- found by the mutation pass: each pins a value the earlier tests only exercised ------------
+
+
+def test_the_noise_floor_is_the_sample_standard_deviation_in_points() -> None:
+    """Killed the surviving mutant that divided by n instead of n - 1. Two samples at ln 0.5 and
+    ln 0.25 are 100 ln 2 points apart, so their sample SD is 100 ln 2 / sqrt 2."""
+
+    def side(*logs: float) -> tuple[SampleScore, ...]:
+        return tuple(
+            SampleScore(index, f"s{index}", "ab" * 32, log, 0.25, 0.5, None)
+            for index, log in enumerate(logs)
+        )
+
+    pairs = [
+        replace(
+            _pair(f"q{n}", n, math.log(0.5), 0.0),
+            a=side(math.log(0.5), math.log(0.25)),
+        )
+        for n in (1, 2)
+    ]
+    summary = build_paired_report(
+        pairs,
+        [],
+        arm_a=replace(_summary("a"), samples_per_question=2),
+        arm_b=_summary("b"),
+        source="replay",
+        ledger_schema_version=20,
+        pairs_sha256="ab" * 32,
+        resamples=200,
+    )
+    (noise,) = summary["noise_floor"]
+    assert noise["sd_points"] == pytest.approx(100 * math.log(2) / math.sqrt(2))
+
+
+def test_the_brier_difference_is_b_minus_a(world: World, two_arms: tuple[str, str]) -> None:
+    """Killed the surviving mutant that reversed it: recomputed from each row's own scores."""
+    paired, pairs, _, _ = report(world, *two_arms)
+    rows = [row for row in pairs if row["included"] and row["question_type"] in BRIER_TYPES]
+
+    def mean(values: list[float]) -> float:
+        return sum(values) / len(values)
+
+    expected = mean(
+        [
+            mean([s["brier"] for s in row["b"]]) - mean([s["brier"] for s in row["a"]])
+            for row in rows
+        ]
+    )
+    assert paired["brier"]["mean_difference"] == pytest.approx(expected, abs=1e-12)
+    assert paired["brier"]["n_questions"] == len(rows) == 5
+
+
+BRIER_TYPES = ("binary", "multiple_choice")

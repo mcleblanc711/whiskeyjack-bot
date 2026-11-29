@@ -212,3 +212,97 @@ def test_the_documented_paired_fields_are_what_the_two_sources_write_and_nothing
     }
     for heading, paths in observed.items():
         assert _field_rows(_section(heading)) == paths, heading
+
+
+# --- found by the mutation pass: each pins a value the earlier tests only exercised ------------
+
+
+def test_a_control_with_two_shadows_is_excluded_as_a_duplicate(shadow: Any, tmp_path: Path) -> None:
+    """Killed the surviving mutant that dropped the duplicate check (020 allows one per lens
+    checkpoint, not one per control, so a second checkpoint can carry a second shadow)."""
+    from whiskeyjack_bot.forecast.record import (
+        canonical_record_json,
+        record_from_json,
+        record_sha256,
+    )
+
+    case, control_id = shadow
+    conn: sqlite3.Connection = case[0]
+    (data,) = conn.execute(
+        "SELECT data FROM tournament_events WHERE kind = 'local_lens_checkpoint'"
+    ).fetchone()
+    second_checkpoint = append(conn, "local_lens_checkpoint", "scope-again", json.loads(data))
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(shadow_forecasts)")]
+    row = dict(zip(columns, conn.execute("SELECT * FROM shadow_forecasts").fetchone(), strict=True))
+    record = record_from_json(row["record_json"]).model_copy(update={"record_id": "shadow-two"})
+    row.update(
+        shadow_forecast_id="shadow-two",
+        local_lens_checkpoint_id=second_checkpoint,
+        record_json=canonical_record_json(record),
+        record_sha256=record_sha256(record),
+    )
+    conn.execute(
+        f"INSERT INTO shadow_forecasts ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+        tuple(row.values()),
+    )
+    conn.commit()
+    _, pairs = _report(case, tmp_path)
+    (only,) = pairs
+    assert only["control_record_id"] == control_id and only["included"] is False
+    assert only["exclusions"] == [{"side": "b", "reason": "shadow_duplicate"}]
+
+
+def test_the_lens_block_carries_the_checkpoints_own_counts(shadow: Any, tmp_path: Path) -> None:
+    """Killed the surviving mutant that zeroed ``local_independent_reports``: each count is
+    compared with the one checkpoint's own summary, read independently through lens_report."""
+    from whiskeyjack_bot.research.lens_report import lens_report
+
+    case, _ = shadow
+    paired, _ = _report(case, tmp_path)
+    (question,) = lens_report(case[0]).questions
+    lens = paired["lens"]
+    assert lens["lens_documents"] == question.lens_documents
+    assert lens["reports"] == question.reports
+    assert lens["independent_reports"] == question.independent_reports
+    assert lens["local_independent_reports"] == question.local_independent_reports
+    assert lens["questions_gaining_a_local_report"] == int(question.local_independent_reports > 0)
+    assert {row["origin"]: row["documents"] for row in lens["origins"]} == question.origins
+    assert {row["overlap_class"]: row["documents"] for row in lens["overlap"]} == question.overlap
+
+
+def test_the_lens_block_sums_its_checkpoints_with_nonzero_local_gains() -> None:
+    """The harness's one checkpoint gains no local report (0 = 0 under a zeroing mutant, which
+    survived the test above). Two summaries with different, non-zero counts pin every sum."""
+    from whiskeyjack_bot.experiment.paired_read import _lens_block
+    from whiskeyjack_bot.research.lens_report import QuestionLens
+
+    def lens(local: int, independent: int, cost: float, unknown: int, **origins: int) -> Any:
+        return QuestionLens(
+            question_id=1,
+            at="",
+            error_type=None,
+            triggered=True,
+            calls=2,
+            requests=2,
+            cost_usd=cost,
+            cost_unknown_calls=unknown,
+            elapsed_seconds=None,
+            lens_documents=sum(origins.values()),
+            origins=origins,
+            overlap={"novel": sum(origins.values())},
+            reports=independent + 1,
+            independent_reports=independent,
+            local_independent_reports=local,
+        )
+
+    block = _lens_block([lens(2, 3, 0.25, 0, local=3, external=1), lens(0, 1, 0.5, 1, local=1)])
+    assert block["local_independent_reports"] == 2
+    assert block["questions_gaining_a_local_report"] == 1
+    assert block["independent_reports"] == 4 and block["reports"] == 6
+    assert block["lens_documents"] == 5
+    assert block["origins"] == [
+        {"origin": "external", "documents": 1},
+        {"origin": "local", "documents": 4},
+    ]
+    assert block["overlap"] == [{"overlap_class": "novel", "documents": 5}]
+    assert block["lens_cost_usd_floor"] == 0.75 and block["lens_cost_unknown_calls"] == 1
