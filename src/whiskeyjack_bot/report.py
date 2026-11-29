@@ -95,7 +95,11 @@ _WHAT: Final = "attribution report"
 # D43). `bot-testing-area` is Metaculus's test area and `minibench` is the pre-launch slug the
 # 2026-09-03 rehearsal ran under; the live series records carry their numeric project ids
 # (33122, 33125). Excluded records stay in `records.jsonl`, marked, and are counted.
-TEST_TOURNAMENTS: Final[tuple[str, ...]] = ("bot-testing-area", "minibench")
+# `32977` is the testing area's numeric project id: the worker persists a numeric project as
+# text, and the committed rehearsal profile (`config/tournament-cup-rehearsal.yaml`) forecasts
+# under it, so the slug alone would let a rehearsal record into every summary and every replay
+# arm (M5-805 review round 1). No live record carried it when it was added (2026-11-29).
+TEST_TOURNAMENTS: Final[tuple[str, ...]] = ("bot-testing-area", "minibench", "32977")
 
 # A cell or bin with fewer observations than this is flagged `small_sample` (owner decision
 # 2026-09-23, D43). The conventional minimum for a mean's normal approximation; it is a flag

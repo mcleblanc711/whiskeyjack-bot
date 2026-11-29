@@ -199,6 +199,8 @@ CONTROLS = (
         "rec-07-discrete", "discrete", 1007, 106, (0, 1, 1, 2, 3, 4, 6, 7, 9), resolution="3.0"
     ),
     Control("rec-08-test-area", "binary", 1008, 107, 0.5, tournament="bot-testing-area"),
+    # The testing area under its numeric project id, as the worker persists it (review round 1).
+    Control("rec-09-test-area-id", "binary", 1009, 108, 0.5, tournament="32977"),
 )
 
 
@@ -387,6 +389,7 @@ def make_arm(
 
 
 ELIGIBLE = [control.record_id for control in CONTROLS if control.tournament == TOURNAMENT]
+TEST_AREA = [control.record_id for control in CONTROLS if control.tournament != TOURNAMENT]
 
 
 def report(
@@ -410,8 +413,8 @@ def report(
 
 @pytest.fixture
 def two_arms(world: World) -> tuple[str, str]:
-    a = make_arm(world, "control", 2, {rid: [0, 1] for rid in ELIGIBLE + ["rec-08-test-area"]})
-    b = make_arm(world, "treatment", 1, {rid: [2] for rid in ELIGIBLE + ["rec-08-test-area"]})
+    a = make_arm(world, "control", 2, {rid: [0, 1] for rid in ELIGIBLE + TEST_AREA})
+    b = make_arm(world, "treatment", 1, {rid: [2] for rid in ELIGIBLE + TEST_AREA})
     return a, b
 
 
@@ -987,3 +990,54 @@ def test_the_brier_difference_is_b_minus_a(world: World, two_arms: tuple[str, st
 
 
 BRIER_TYPES = ("binary", "multiple_choice")
+
+
+# --- review round 1 (candidate on 5efef12): each reproduced before the fix ---------------------
+
+
+def test_the_testing_area_is_excluded_under_its_slug_and_its_numeric_id(
+    world: World, two_arms: tuple[str, str]
+) -> None:
+    """B1: a record under project 32977 entered the comparison (8 questions, not 7)."""
+    paired, pairs, _, _ = report(world, *two_arms)
+    reasons = {row["control_record_id"]: row["exclusions"] for row in pairs if not row["included"]}
+    assert reasons == {
+        "rec-08-test-area": [{"side": "both", "reason": "not_in_population"}],
+        "rec-09-test-area-id": [{"side": "both", "reason": "not_in_population"}],
+    }
+    assert paired["population"]["paired_questions"] == 7
+
+
+def test_a_missing_index_cannot_mask_a_forecast_about_another_question(world: World) -> None:
+    """B2: index 0 bound to the wrong question, index 1 never bought. Before the fix the report
+    succeeded with ``sample_missing``; the public writer accepts such a row."""
+    a = make_arm(world, "control", 1, {rid: [0] for rid in ELIGIBLE})
+    b = make_arm(
+        world,
+        "treatment",
+        2,
+        {rid: [1, 1] for rid in ELIGIBLE if rid != "rec-01-binary"},
+        selection=ELIGIBLE,
+    )
+    control = world.control("rec-01-binary")
+    other = _arm_record(world, _control(world, "rec-03-group-a"), 1)
+    store = open_store(world.store())
+    live = connect_readonly(world.ledger)
+    try:
+        append_arm_sample(store, live, _sample(b, _run_id(world.store(), b), control, 0, other))
+    finally:
+        store.close()
+        live.close()
+    with pytest.raises(ExperimentError, match="not about its control's question"):
+        report(world, a, b)
+
+
+def test_a_selected_control_the_ledger_lacks_is_refused_even_when_never_sampled(
+    world: World,
+) -> None:
+    """B2: before the fix it was excluded as ``not_in_population`` and ``sample_missing``."""
+    selection = ELIGIBLE + ["rec-99-gone"]
+    a = make_arm(world, "control", 1, {rid: [0] for rid in ELIGIBLE}, selection=selection)
+    b = make_arm(world, "treatment", 1, {rid: [1] for rid in ELIGIBLE}, selection=selection)
+    with pytest.raises(ExperimentError, match="written against this ledger"):
+        report(world, a, b)

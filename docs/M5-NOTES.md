@@ -505,7 +505,9 @@ Randomness is `shake_256(seed, table, resample)`, M5-806's "randomness is a hash
 change with which arm is called A. Every sum is `math.fsum` (exact, order-free), every mean one
 division clamped into the range it averages, and the interval uses symmetric order statistics
 (`m[249]`, `m[9750]`) without interpolation. Together these make swapping A and B negate the
-estimate and the interval **bit for bit**, and a property test asserts it. Measured: 10,000 resamples
+estimate and the interval exactly, as numbers: a zero stays `+0.0` in both directions (IEEE
+subtraction of equal values gives `+0.0` either way), so the equality is numeric, not bitwise at
+zero. A property test asserts it. Measured: 10,000 resamples
 over 300 posts take 1.1 s for one table (2026-11-29, this machine).
 
 ### Decision — what is claimed (AC2)
@@ -516,6 +518,10 @@ interval collapses to a point that "excludes zero" without meaning anything. The
 smoke pair therefore reads "no difference claimed" whatever its numbers are. A claim is made in
 either direction (`b_scores_higher`, `b_scores_lower`): a result against the hypothesis is
 reported like any other (SOURCE-ALPHA "Reported whatever the result").
+
+A constant non-zero difference across 30 or more posts gives a point interval away from zero and
+**is** claimed: every post moved the same way, and the post-level sign test agrees. The floor is
+on posts, not on spread; a degenerate interval below the floor is what it guards against.
 
 ### Decision — smaller choices, stated so they are not proposed as findings
 
@@ -580,11 +586,6 @@ live control's configuration at forecast time is not recorded beside it.
 
 ### Standing risk — not verifiable offline
 
-- **Project 32977 is not in `TEST_TOURNAMENTS`.** The list holds the slugs `bot-testing-area`
-  and `minibench`; the testing area's numeric id is 32977. No live record carries it today
-  (2026-11-29: live tournaments are 33122–33169 plus the two slugs), so the population is right,
-  but a future record written under the numeric id would enter it. Pre-existing in
-  `report.py`, not introduced here; noted for M5-804's owner.
 - **The CDF rebuild matches the posted CDF today** (135 of 135). A change to `forecast/cdf.py`,
   the SDK pin or the numeric calibration would score old numeric arm samples differently than
   they were posted. The settings digest catches a calibration change; a code change would not.
@@ -629,3 +630,36 @@ a test, and all four were confirmed killed on re-run:
 Every killing test is named in the run's output; the guards each refusal test targets are all on
 the list (settings, control hash, same question, population, index, selection, outcome-unknown,
 shadow hash, spec hash, `mode=ro`).
+
+
+### Review
+
+**Round 1, candidate not accepted (`5efef12`).** `review-runner.py` rejected the answer as
+"missing or mismatched reviewed commit": its first line named the right commit followed by two
+trailing spaces (a markdown line break), and the validator compares the line exactly. Under the
+contract a failed candidate consumes no round. Its findings were still read as information and
+each was **reproduced by execution against `5efef12` before any fix**:
+
+- **B1: the testing area under its numeric id entered the comparison.** Reproduced: a control in
+  tournament `32977` was paired. `32977` is the testing project (`docs/LAUNCH-REHEARSAL.md`,
+  `config/tournament-cup-rehearsal.yaml`) and the worker persists the numeric id as text. It was
+  this item's own standing-risk note; the reviewer showed the branch depends on the rule and
+  extends its reach to paired scores. Fixed in `report.TEST_TOURNAMENTS` (so the attribution
+  report and replay-arm selection exclude it too; no live record carries it). Both test
+  harnesses forecast in the testing area, because a test profile may activate nothing else, so
+  their fixtures lift only that id, and two new tests check the real list excludes the
+  harnesses' own records from the paired report and from replay-arm selection.
+- **B2: an ordinary exclusion could mask corruption.** Reproduced both: a forecast bound to the
+  wrong question was reported as `sample_missing` when another index was missing; a selected
+  control the ledger lacks was reported as `not_in_population`. Now every selected control and
+  every stored forecast's question binding is verified **before** any exclusion is decided.
+- **B3: the shadow arm's totals dropped stored rows once a question left the comparison.**
+  Reproduced: after annulment both arms showed `all_samples: 0`. Totals now count every stored
+  shadow and every referenced control before filtering; the paired subtotals come from the
+  included pairs.
+- **B4: raw exceptions from public helpers.** Reproduced: `TypeError` from an unhashable question
+  type and `UnicodeEncodeError` from a non-ASCII seed. Every public entry point now types its
+  inputs; a seed is UTF-8 (a lone surrogate is refused, value withheld). The corruption
+  property gained unhashable shapes, and a new property draws arbitrary seed text.
+- **Non-blocking:** the point-interval policy and the signed-zero wording are stated above;
+  numeric scoring provenance is already the standing risk on the CDF rebuild.

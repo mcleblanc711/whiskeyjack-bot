@@ -210,7 +210,7 @@ def check_pair(pair: object) -> QuestionPair:
         value = getattr(pair, name)
         if type(value) is not int or value < 1:
             raise ExperimentError(f"a paired question's {name} is not a positive integer")
-    if pair.question_type not in POINTS_PER_NAT:
+    if type(pair.question_type) is not str or pair.question_type not in POINTS_PER_NAT:
         raise ExperimentError("a paired question's type is not one this report scores")
     if pair.outcome_yes is not None and (
         type(pair.outcome_yes) is not int or pair.outcome_yes not in (0, 1)
@@ -250,6 +250,7 @@ def _mean(values: Sequence[float]) -> float:
 
 def difference(pair: QuestionPair) -> float:
     """B minus A for one question, in spot peer points."""
+    pair = check_pair(pair)
     return POINTS_PER_NAT[pair.question_type] * (
         _mean([sample.log_score for sample in pair.b])
         - _mean([sample.log_score for sample in pair.a])
@@ -258,7 +259,12 @@ def difference(pair: QuestionPair) -> float:
 
 def _draws(table: str, resample: int, count: int, seed: str) -> list[int]:
     """``count`` indices in ``range(count)`` for one resample, read from a hash."""
-    stream = hashlib.shake_256(f"{seed}\x1f{table}\x1f{resample}".encode("ascii")).digest(8 * count)
+    try:
+        key = f"{seed}\x1f{table}\x1f{resample}".encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate: not text that has one encoding. The value is not named.
+        raise ExperimentError("the bootstrap seed and table must be encodable text") from None
+    stream = hashlib.shake_256(key).digest(8 * count)
     return [(int.from_bytes(stream[8 * j : 8 * j + 8], "big") * count) >> 64 for j in range(count)]
 
 
@@ -287,6 +293,25 @@ def cluster_bootstrap(
     """
     if type(resamples) is not int or resamples < 1:
         raise ExperimentError("the resample count must be a positive integer")
+    if type(seed) is not str or type(table) is not str:
+        raise ExperimentError("the bootstrap seed and table must be text")
+    if (
+        type(bounds) is not tuple
+        or len(bounds) != 2
+        or any(type(value) is not float or not math.isfinite(value) for value in bounds)
+        or bounds[0] > bounds[1]
+    ):
+        raise ExperimentError("the bootstrap bounds must be two ordered finite numbers")
+    for cluster in clusters:
+        if (
+            type(cluster) is not tuple
+            or len(cluster) != 2
+            or type(cluster[0]) is not float
+            or not math.isfinite(cluster[0])
+            or type(cluster[1]) is not int
+            or cluster[1] < 1
+        ):
+            raise ExperimentError("a bootstrap cluster is not a finite sum and a positive count")
     tail = _tail(resamples)
     count = len(clusters)
     if count == 0:
@@ -318,6 +343,8 @@ def _binomial_two_sided(positive: int, negative: int) -> float:
 
 def sign_test(values: Sequence[float]) -> dict[str, Any]:
     """Counts of positive, negative and exactly-zero values, and the exact two-sided p-value."""
+    if any(type(value) is not float or math.isnan(value) for value in values):
+        raise ExperimentError("a sign test is over numbers")
     positive = sum(1 for value in values if value > 0.0)
     negative = sum(1 for value in values if value < 0.0)
     return {
@@ -363,6 +390,7 @@ def comparison_table(
     """One table: n, the estimate, its interval, both arms' mean log scores, the verdict."""
     if not pairs:
         raise ExperimentError("a comparison table needs at least one paired question")
+    pairs = [check_pair(pair) for pair in pairs]
     differences = [difference(pair) for pair in pairs]
     posts = _posts(pairs)
     clusters = [(math.fsum(values), len(values)) for _, values in posts]
@@ -542,8 +570,17 @@ def build_paired_report(
         raise ExperimentError("a lens block is carried exactly for the shadow pair")
     for question in excluded:
         excluded_row(question)
+    if not isinstance(arm_a, ArmSummary) or not isinstance(arm_b, ArmSummary):
+        raise ExperimentError("the arms are not described by ArmSummary")
     if arm_a.side != "a" or arm_b.side != "b":
         raise ExperimentError("the arm summaries are not on sides a and b")
+    for arm in (arm_a, arm_b):
+        if type(arm.samples_per_question) is not int or arm.samples_per_question < 1:
+            raise ExperimentError("an arm's samples per question is not a positive integer")
+    if type(ledger_schema_version) is not int:
+        raise ExperimentError("the ledger schema version is not an integer")
+    if lens is not None and not isinstance(lens, Mapping):
+        raise ExperimentError("the lens block is not a mapping")
     _require_sha256(pairs_sha256, "the pairs file digest")
     checked = sorted((check_pair(pair) for pair in pairs), key=lambda p: p.control_record_id)
     if len({pair.control_record_id for pair in checked}) != len(checked):
@@ -682,9 +719,22 @@ def pair_row(pair: QuestionPair) -> dict[str, Any]:
 
 def excluded_row(question: ExcludedQuestion) -> dict[str, Any]:
     """One ``pairs.jsonl`` row for a question that did not enter the comparison."""
-    if not isinstance(question, ExcludedQuestion) or not question.reasons:
+    if (
+        not isinstance(question, ExcludedQuestion)
+        or type(question.reasons) is not tuple
+        or not question.reasons
+    ):
         raise ExperimentError("an excluded question must carry at least one reason")
-    for side, reason in question.reasons:
+    if type(question.control_record_id) is not str or (
+        question.question_type is not None and type(question.question_type) is not str
+    ):
+        raise ExperimentError("an excluded question's id and type must be text")
+    for item in question.reasons:
+        if type(item) is not tuple or len(item) != 2:
+            raise ExperimentError("an exclusion is a (side, reason) pair")
+        side, reason = item
+        if type(side) is not str or type(reason) is not str:
+            raise ExperimentError("an exclusion names a side or reason this report does not know")
         if side not in get_args(ExclusionSide) or reason not in EXCLUSIONS:
             raise ExperimentError("an exclusion names a side or reason this report does not know")
     return {

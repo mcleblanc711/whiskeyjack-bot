@@ -405,13 +405,24 @@ def read_replay(
             )
         return controls[record_id]
 
-    # Every sample's control must be this ledger's record, by hash.
-    for sample in (*samples_a, *samples_b):
-        if record_sha256(control(sample.control_record_id)) != sample.control_forecast_sha256:
-            raise ExperimentError(
-                "an arm sample's control hash disagrees with the ledger's record; the store was "
-                "not written against this ledger"
-            )
+    # Verify everything the stores claim **before** any exclusion is decided, so an ordinary
+    # reason (a missing sample, a question that left the population) can never mask a store
+    # written against another ledger or a forecast bound to the wrong question (review round 1).
+    # Every control either arm selected must be this ledger's record, sampled or not ...
+    for record_id in sorted(set(stored_a.selection) | set(stored_b.selection)):
+        control(record_id)
+    # ... every sample's control hash must be the ledger's, and every stored forecast must be
+    # about its control's question, whether or not its question is later compared.
+    for name, samples in (("arm A", samples_a), ("arm B", samples_b)):
+        for sample in samples:
+            stored_control = control(sample.control_record_id)
+            if record_sha256(stored_control) != sample.control_forecast_sha256:
+                raise ExperimentError(
+                    "an arm sample's control hash disagrees with the ledger's record; the store "
+                    "was not written against this ledger"
+                )
+            if sample.record is not None:
+                _require_same_question(sample.record, stored_control, f"a sample of {name}")
 
     calibration = config.numeric_calibration
     pairs: list[QuestionPair] = []
@@ -575,16 +586,25 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
     pairs: list[QuestionPair] = []
     excluded: list[ExcludedQuestion] = []
     lenses = []
-    control_costs: list[int | None] = []
-    shadow_costs: list[int | None] = []
+    # The arm totals cover every stored row, counted before any question is filtered out (review
+    # round 1: an annulled question must not make its stored shadow, or its control, vanish from
+    # the arm's cost). The paired subtotals come from the included pairs' own samples.
+    control_costs: dict[str, int | None] = {}
+    shadow_costs = {shadow.shadow_forecast_id: _microusd(shadow.cost_usd) for shadow in shadows}
     prompts_a: set[str] = set()
     models_a: set[str] = set()
-    models_b: set[str] = set()
+    models_b = {shadow.record.model_settings.name for shadow in shadows}
+    controls: list[ForecastRecord] = []
     for record_id in sorted(set(by_control) | set(attempts)):
         rows = by_control.get(record_id, [])
         record = _wrap(lambda: read_forecast_record(live, record_id), "a shadow's control record")
+        controls.append(record)
         for shadow in rows:
             _require_same_question(shadow.record, record, "a shadow forecast")
+        facts = _wrap(lambda: read_facts(live, record_id), "a control's cost")
+        control_costs[record_id] = _microusd(facts.model_cost_usd)
+        prompts_a.add(record.model_settings.prompt_sha256)
+        models_a.add(record.model_settings.name)
         reasons: list[tuple[ExclusionSide, Exclusion]] = []
         if record_id not in eligible:
             reasons.append(("both", "not_in_population"))
@@ -602,7 +622,6 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
         resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
         if resolution is None:
             raise ExperimentError("a population record has no resolution; the ledger moved")
-        facts = _wrap(lambda: read_facts(live, record_id), "a control's cost")
         lens = _wrap(
             lambda: summarize_checkpoint(live, shadow.local_lens_checkpoint_id),
             "the shadow's lens checkpoint",
@@ -610,20 +629,18 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
         if lens.question_id != record.question_id:
             raise ExperimentError("a shadow's lens checkpoint is about another question")
         lenses.append(lens)
-        control_costs.append(_microusd(facts.model_cost_usd))
-        shadow_costs.append(_microusd(shadow.cost_usd))
         a = _single(
-            record_id, record, score_record(record, resolution, calibration), control_costs[-1]
+            record_id,
+            record,
+            score_record(record, resolution, calibration),
+            control_costs[record_id],
         )
         b = _single(
             shadow.shadow_forecast_id,
             shadow.record,
             score_record(shadow.record, resolution, calibration),
-            shadow_costs[-1],
+            shadow_costs[shadow.shadow_forecast_id],
         )
-        prompts_a.add(record.model_settings.prompt_sha256)
-        models_a.add(record.model_settings.name)
-        models_b.add(shadow.record.model_settings.name)
         pairs.append(
             QuestionPair(
                 control_record_id=record_id,
@@ -662,10 +679,14 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
         source="shadow",
         pairs=tuple(pairs),
         excluded=tuple(excluded),
-        arm_a=summary("a", "live control", "forecast_records", control_costs, prompts_a),
-        arm_b=summary("b", "shadow lens arm", "shadow_forecasts", shadow_costs, prompts_b),
+        arm_a=summary(
+            "a", "live control", "forecast_records", list(control_costs.values()), prompts_a
+        ),
+        arm_b=summary(
+            "b", "shadow lens arm", "shadow_forecasts", list(shadow_costs.values()), prompts_b
+        ),
         samples_sha256=(
-            _digest([[pair.control_record_id, pair.control_forecast_sha256] for pair in pairs]),
+            _digest([[record.record_id, record_sha256(record)] for record in controls]),
             _digest([[shadow.shadow_forecast_id, shadow.record_sha256] for shadow in shadows]),
         ),
         lens=_lens_block(lenses),

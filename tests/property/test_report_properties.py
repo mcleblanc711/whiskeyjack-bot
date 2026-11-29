@@ -61,7 +61,7 @@ TYPES = ("binary", "multiple_choice", "numeric", "discrete")
 STATUSES = ("draft", "validated", "approved", "failed") + ("submitted", "resolved", "scored") * 3
 KINDS = ("resolved",) * 4 + ("annulled", "ambiguous", "withheld", "unresolved")
 TAGS = ("base_rate", "status_quo", "trend", "inside_view")
-TOURNAMENTS = ("33125", "33122") * 3 + ("bot-testing-area", "minibench")
+TOURNAMENTS = ("33125", "33122") * 3 + ("bot-testing-area", "minibench", "32977")
 
 # Metrics each question type is scored on, with their current versions and baselines.
 _PLATFORM = tuple(

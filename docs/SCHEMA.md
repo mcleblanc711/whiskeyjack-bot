@@ -567,7 +567,8 @@ calibration bins and score summaries, every cell carrying its `n` and a small-sa
 - **Files:** `records.jsonl`, `report.json`, then `manifest.json`, written last. Nothing is
   overwritten; a render refusal leaves no files.
 - **Population.** Every forecast record appears in `records.jsonl`. Records whose
-  `tournament_id` is in `report.py:TEST_TOURNAMENTS` (`bot-testing-area`, `minibench`) are
+  `tournament_id` is in `report.py:TEST_TOURNAMENTS` (`bot-testing-area`, `minibench`, and the
+  testing area's numeric id `32977`) are
   marked `included: false` with `exclusion: test_tournament`, counted, and excluded from every
   summary (D43).
 - **One state per record** (`report.py:RecordState`), by precedence:

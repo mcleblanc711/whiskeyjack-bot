@@ -40,6 +40,7 @@ from whiskeyjack_bot.experiment.paired import (
     QuestionPair,
     SampleScore,
     build_paired_report,
+    comparison_table,
     difference,
     excluded_row,
     pair_row,
@@ -282,6 +283,13 @@ _CORRUPTIONS = (
     ("probability", lambda p: replace(p, a=(replace(p.a[0], probability_yes=1.5), *p.a[1:]))),
     ("brier", lambda p: replace(p, a=(replace(p.a[0], brier=float("nan")), *p.a[1:]))),
     ("not a pair", lambda p: CANARY),
+    # Unhashable and wrongly typed field shapes (review round 1, B4): before the fix a list as
+    # the question type raised a raw TypeError from the dictionary lookup.
+    ("unhashable type", lambda p: replace(p, question_type=[CANARY])),
+    ("dict type", lambda p: replace(p, question_type={CANARY: 1})),
+    ("list post", lambda p: replace(p, post_id=[1])),
+    ("list samples", lambda p: replace(p, a=list(p.a))),
+    ("list outcome", lambda p: replace(p, outcome_yes=[1])),
 )
 
 
@@ -346,3 +354,35 @@ def test_the_strategy_reaches_every_branch() -> None:
         "nonzero_estimate",
     ):
         assert seen[branch] > 0, (branch, seen)
+
+
+@given(datasets(), st.text())
+def test_any_seed_text_either_works_or_is_refused_as_the_module_error(
+    data: tuple[list[QuestionPair], int, int], seed: str
+) -> None:
+    """B4 (review round 1): a non-ASCII seed raised a raw UnicodeEncodeError that rendered the
+    character. Valid text is now encoded as UTF-8; a lone surrogate is refused, value withheld."""
+    pairs, _, _ = data
+    if not pairs:
+        return
+    try:
+        comparison_table(pairs, table="all", seed=seed, resamples=RESAMPLES)
+    except ExperimentError as exc:
+        assert seed == "" or seed not in str(exc)
+
+
+def test_a_non_ascii_seed_is_accepted_and_a_surrogate_is_refused() -> None:
+    pair = QuestionPair(
+        control_record_id="q",
+        control_forecast_sha256=SHA,
+        observation_sha256=SHA,
+        question_id=1,
+        post_id=1,
+        question_type="numeric",
+        outcome_yes=None,
+        a=(SampleScore(0, "s", SHA, -1.0, None, None, None),),
+        b=(SampleScore(0, "t", SHA, -0.5, None, None, None),),
+    )
+    assert comparison_table([pair], table="all", seed="réplique", resamples=RESAMPLES)
+    with pytest.raises(ExperimentError, match="encodable text"):
+        comparison_table([pair], table="all", seed="\ud800", resamples=RESAMPLES)

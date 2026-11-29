@@ -32,6 +32,7 @@ from test_paired_report import (  # type: ignore[import-not-found]
 from test_schema_doc import _field_rows, _paths, _section  # type: ignore[import-not-found]
 from test_shadow_forecast import SHADOW_ON  # type: ignore[import-not-found]
 
+from whiskeyjack_bot import report as report_module
 from whiskeyjack_bot.experiment.errors import ExperimentError
 from whiskeyjack_bot.experiment.paired_read import (
     PAIRED_FILENAME,
@@ -45,7 +46,20 @@ from whiskeyjack_bot.tournament_state import append
 
 
 @pytest.fixture
-def shadow(tmp_path: Path) -> Iterator[Any]:
+def shadow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """One control and its shadow, resolved, from a real worker pass.
+
+    The harness can only forecast in the testing area (project 32977): a test profile may
+    activate nothing else, and its fake platform serves only that project. The report excludes
+    the testing area, so for this fixture the numeric id is lifted from the exclusion list,
+    standing in for a shadow pair recorded in a live tournament -- the only place one is ever
+    made. ``test_the_testing_area_shadow_is_excluded_unpatched`` checks the real list.
+    """
+    monkeypatch.setattr(
+        report_module,
+        "TEST_TOURNAMENTS",
+        tuple(t for t in report_module.TEST_TOURNAMENTS if t != "32977"),
+    )
     case = _build(tmp_path, enabled=True, shadow=SHADOW_ON)
     result = _poll(case, ExaTransport())
     assert result["forecast_confirmed"] == 1
@@ -54,6 +68,23 @@ def shadow(tmp_path: Path) -> Iterator[Any]:
     resolve(conn, str(control_id))
     yield case, str(control_id)
     conn.close()
+
+
+def test_the_testing_area_shadow_is_excluded_unpatched(tmp_path: Path) -> None:
+    """Under the real exclusion list the harness's testing-area pair never enters (round 1, B1)."""
+    case = _build(tmp_path, enabled=True, shadow=SHADOW_ON)
+    try:
+        assert _poll(case, ExaTransport())["forecast_confirmed"] == 1
+        (control_id,) = [
+            row[0] for row in case[0].execute("SELECT record_id FROM forecast_records")
+        ]
+        resolve(case[0], str(control_id))
+        paired, pairs = _report(case, tmp_path)
+    finally:
+        case[0].close()
+    (row,) = pairs
+    assert row["exclusions"] == [{"side": "both", "reason": "not_in_population"}]
+    assert paired["population"]["paired_questions"] == 0
 
 
 def _report(case: Any, tmp_path: Path, name: str = "shadow-out") -> tuple[dict[str, Any], Any]:
@@ -306,3 +337,26 @@ def test_the_lens_block_sums_its_checkpoints_with_nonzero_local_gains() -> None:
     ]
     assert block["overlap"] == [{"overlap_class": "novel", "documents": 5}]
     assert block["lens_cost_usd_floor"] == 0.75 and block["lens_cost_unknown_calls"] == 1
+
+
+def test_an_annulled_question_keeps_its_stored_rows_in_the_arm_totals(
+    shadow: Any, tmp_path: Path
+) -> None:
+    """B3 (review round 1): annulling the question made the stored shadow and its control vanish
+    from ``all_samples`` and ``all_cost_microusd``. They count; only the paired subtotals drop."""
+    case, control_id = shadow
+    conn: sqlite3.Connection = case[0]
+    (shadow_cost,) = conn.execute("SELECT cost_usd FROM shadow_forecasts").fetchone()
+    (control_cost,) = conn.execute("SELECT cost_usd FROM forecast_records").fetchone()
+    resolve(conn, control_id, resolution="annulled")
+    paired, pairs = _report(case, tmp_path)
+    (row,) = pairs
+    assert row["exclusions"] == [{"side": "both", "reason": "not_in_population"}]
+    cost = {cell["side"]: cell for cell in paired["cost"]}
+    for side, value in (("a", control_cost), ("b", shadow_cost)):
+        assert cost[side]["all_samples"] == 1
+        assert cost[side]["all_cost_microusd"] == (0 if value is None else round(value * 1e6))
+        assert cost[side]["all_cost_unknown_samples"] == (1 if value is None else 0)
+        assert cost[side]["paired_samples"] == 0
+    # Not vacuous although the harness's fake model reports no cost: before the fix both
+    # all_samples were 0; now each arm counts its one stored row (unknown cost or not).
