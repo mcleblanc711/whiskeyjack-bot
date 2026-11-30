@@ -29,9 +29,10 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 from query_rows import SOURCE_RECORD, build_query_ledger
 
-from tests.unit.test_ledger_query import SWEEP
+from tests.unit import test_paired_report as _paired
+from tests.unit.test_ledger_query import CONFIGURED_SWEEP, SWEEP
 from whiskeyjack_bot import cli
-from whiskeyjack_bot.mcp_server import UNEXPECTED_FAILURE, build_server
+from whiskeyjack_bot.mcp_server import UNEXPECTED_FAILURE, WITHHELD_DIAGNOSTIC, build_server
 from whiskeyjack_bot.query.tools import LedgerQuery
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,6 +75,24 @@ def test_a_client_lists_every_tool_with_a_schema_and_read_only_hints(mcp_templat
         assert tool.annotations is not None
         assert tool.annotations.readOnlyHint is True
         assert tool.annotations.openWorldHint is False
+
+
+def test_a_configured_client_lists_and_calls_all_seven_tools(mcp_template: Path) -> None:
+    """AC7 on the configured server, compare_arms included (round 1, B4)."""
+
+    async def body(client: ClientSession) -> tuple[Any, list[Any]]:
+        listed = await client.list_tools()
+        return listed, [
+            await client.call_tool(name, arguments) for name, arguments in CONFIGURED_SWEEP
+        ]
+
+    listed, results = _session_run(LedgerQuery(mcp_template, config=_paired._config()), body)
+    names = [tool.name for tool in listed.tools]
+    assert len(names) == 7 and names[-1] == "compare_arms"
+    assert {name for name, _ in CONFIGURED_SWEEP} == set(names)
+    for (name, _), result in zip(CONFIGURED_SWEEP, results, strict=True):
+        assert result.isError is False, name
+        assert json.loads(result.content[0].text) == result.structuredContent
 
 
 def test_a_client_calls_every_tool_and_reads_the_same_object_twice(mcp_template: Path) -> None:
@@ -189,17 +208,31 @@ def _protocol_message(line: str) -> Any:
 
 
 def test_stdout_carries_json_rpc_and_nothing_else(mcp_template: Path, tmp_path: Path) -> None:
-    """Every byte the command writes to stdout is a JSON-RPC message.
+    """Every byte on stdout is a JSON-RPC message, and no request value reaches either stream.
 
     Read raw rather than through the SDK client, because that client drops a line that is not
     JSON without failing: a stray ``print``, or an SDK warning reaching stdout, passed the test
     above when the mutation was tried (2026-11-30). A stricter client would fail on that line.
     ``compare_arms`` goes first because its lazy import is what prints warnings.
+
+    Requests 4-6 are a client's ordinary mistakes carrying a canary: an unknown tool name,
+    arguments that are not an object, and a wrong-typed argument. The SDK's own diagnostics
+    quote such requests (``Tool '<name>' not listed``, ``Failed to validate request: <e>``);
+    round 1 (B2) found them on stderr, so stderr is read and checked too.
     """
     ledger = tmp_path / "data" / "bot.sqlite3"
     ledger.parent.mkdir(parents=True)
     ledger.write_bytes(mcp_template.read_bytes())
     config = _config(tmp_path, ledger)
+
+    def call(identifier: int, name: str, arguments: Any) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "id": identifier,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+
     messages = [
         {
             "jsonrpc": "2.0",
@@ -212,24 +245,18 @@ def test_stdout_carries_json_rpc_and_nothing_else(mcp_template: Path, tmp_path: 
             },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {"name": "compare_arms", "arguments": {"source": "shadow"}},
-        },
-        {
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {"name": "forecast_sources", "arguments": {"record_id": SOURCE_RECORD}},
-        },
+        call(2, "compare_arms", {"source": "shadow"}),
+        call(3, "forecast_sources", {"record_id": SOURCE_RECORD}),
+        call(4, CANARY, {}),
+        call(5, "find_forecasts", CANARY),
+        call(6, "find_forecasts", {"limit": CANARY}),
     ]
+    expected = {1, 2, 3, 4, 5, 6}
     process = subprocess.Popen(
         [sys.executable, "-m", "whiskeyjack_bot.cli", "mcp-serve", "--config", str(config)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         text=True,
         cwd=ROOT,
         # Unbuffered, so a stray write reaches the pipe when it happens. Buffered, a short one
@@ -238,38 +265,52 @@ def test_stdout_carries_json_rpc_and_nothing_else(mcp_template: Path, tmp_path: 
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
     assert process.stdin is not None and process.stdout is not None
+    assert process.stderr is not None
+    stderr_chunks: list[str] = []
+    # Drained concurrently, so a chatty stderr can never fill its pipe and stall the server.
+    drain = threading.Thread(target=lambda: stderr_chunks.append(process.stderr.read()))
+    drain.start()
     # A deadline, so a server that stops answering fails the test instead of hanging the suite.
     watchdog = threading.Timer(120, process.kill)
     watchdog.start()
     lines: list[str] = []
+    answers: dict[int, dict[str, Any]] = {}
     try:
         for message in messages:
             process.stdin.write(json.dumps(message) + "\n")
             process.stdin.flush()
-        answered: set[int] = set()
-        while answered != {1, 2, 3}:
+        while set(answers) != expected:
             line = process.stdout.readline()
             if not line:
                 break
             lines.append(line)
             parsed = _protocol_message(line)
             if isinstance(parsed, dict) and "id" in parsed:
-                answered.add(parsed["id"])
+                answers[parsed["id"]] = parsed
         # Then everything else until EOF: stdout to a pipe is block-buffered, so a stray line
         # can sit in the buffer and only reach the pipe when the process exits. Stopping at the
         # last answer would never see it (the first version of this test did exactly that).
         process.stdin.close()
         lines.extend(process.stdout.read().splitlines(keepends=True))
         process.wait(timeout=60)
+        drain.join(timeout=60)
     finally:
         watchdog.cancel()
         process.kill()
-    assert answered == {1, 2, 3}
+    assert set(answers) == expected
     for line in lines:
         message = _protocol_message(line)
         assert message["jsonrpc"] == "2.0"
-        assert "error" not in message
-        assert message.get("result", {}).get("isError") in (None, False)
+        assert CANARY not in line
+    for identifier in (1, 2, 3):
+        assert "error" not in answers[identifier]
+        assert answers[identifier]["result"].get("isError") in (None, False)
+    for identifier in (4, 5, 6):
+        answer = answers[identifier]
+        assert "error" in answer or answer["result"]["isError"] is True, identifier
+    stderr = "".join(stderr_chunks)
+    assert CANARY not in stderr
+    assert WITHHELD_DIAGNOSTIC in stderr, "vacuity guard: the SDK did log, and it was withheld"
 
 
 def test_a_missing_ledger_is_refused_on_stderr_with_stdout_left_clean(

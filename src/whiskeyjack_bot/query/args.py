@@ -21,6 +21,7 @@ binding it raises ``UnicodeEncodeError``, whose message quotes the character.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import AfterValidator, AwareDatetime, Field, ValidationError
@@ -50,6 +51,18 @@ def _storable(value: str) -> str:
         raise authored_error("identifier_blank", "must not be blank")
     return value
 
+
+def _utc_representable(value: datetime) -> datetime:
+    # An aware timestamp near either end of the calendar can pass the shape check and still
+    # overflow when moved to UTC, which every date filter does (round 1, B3).
+    try:
+        value.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        raise authored_error("datetime_out_of_range", "must be representable in UTC") from None
+    return value
+
+
+UtcBound = Annotated[AwareDatetime, AfterValidator(_utc_representable)]
 
 Identifier = Annotated[
     str, Field(min_length=1, max_length=MAX_IDENTIFIER_LENGTH), AfterValidator(_storable)
@@ -97,8 +110,8 @@ class FindForecastsArgs(_StrictModel):
     probability_max: Probability | None = Field(
         default=None, description="Binary only: probability_yes at most this."
     )
-    generated_after: AwareDatetime | None = None
-    generated_before: AwareDatetime | None = None
+    generated_after: UtcBound | None = None
+    generated_before: UtcBound | None = None
     limit: int = Field(default=DEFAULT_PAGE, ge=1, le=MAX_PAGE)
     offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
 

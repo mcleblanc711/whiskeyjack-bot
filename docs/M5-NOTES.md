@@ -897,3 +897,42 @@ was checked to be the intended assertion.
   because the SDK's stdio wrapper closes the shared buffer first. The raw test now reads stdout
   through EOF with `PYTHONUNBUFFERED=1`, and it kills the mutant on the "not a JSON-RPC message"
   assertion.
+
+### Review
+
+**Round 1 (`4863dad`): CHANGES REQUESTED, four blocking findings.** Each was reproduced by
+execution on `4863dad` before any fix was written.
+
+- **B1: `compare_arms` could open a socket.** The lazy import reaches litellm, which fetches its
+  pricing map over HTTP at import unless `LITELLM_LOCAL_MODEL_COST_MAP` is set. Reproduced: a
+  fresh interpreter importing `paired_read` with the variable unset made a DNS lookup for
+  `raw.githubusercontent.com`. The suite never saw it, because `tests/conftest.py` sets the
+  variable for every test and every subprocess. The deployed systemd units set it too, but a
+  server launched by an MCP client has no unit. **Fix:** `_compare_arms` sets the variable before
+  the import, unconditionally. **Test:** a fresh interpreter with the variable removed and every
+  socket entry point trapped. It calls `compare_arms` and asserts zero attempts, and that litellm
+  was absent before the call and present after, so the call is what is witnessed. Mutant
+  (assignment removed): killed.
+- **B2: SDK diagnostics echoed request values on stderr.** Reproduced against the real process:
+  `Tool '<canary>' not listed`, and pydantic `input_value=` text from the session's
+  `Failed to validate request`. Both are f-strings formatted before any filter sees them, and
+  mostly logged through the **root** logger. **Fix:**
+  `mcp_server.withhold_diagnostics`, called only by `serve_stdio` in the server process. It sends
+  every log record and captured warning to stderr as `<level> <logger>: detail withheld`, never
+  rendering the message, its arguments or a traceback. **Test:** the raw stdio test now sends
+  three canary-carrying client mistakes (unknown tool, non-object arguments, wrong-typed
+  argument). It asserts the canary is on neither stream, that each request is answered as an
+  error, and that the withheld line appeared (vacuity guard). Mutant (call removed): killed, on
+  `Tool '<canary>' not listed`.
+- **B3: an out-of-range date escaped as `OverflowError`.** Reproduced with
+  `9999-12-31T23:59:59-01:00`. **Fix:** a `UtcBound` validator refuses a bound that cannot be
+  moved to UTC (`datetime_out_of_range`). **Tests:** parametrized unit cases at both calendar
+  ends, and a property that draws aware stamps weighted to both ends with every minute offset.
+  Mutant (validator removed): killed by the property's `astimezone`.
+- **B4: the in-process round trip and the byte-identity sweep covered six tools.** **Fix:** a
+  configured in-process client lists and calls all seven, and the byte-identity sweep runs all
+  seven, `compare_arms` included, asserting the called set is the served set.
+
+**Non-blocking, carried as a backlog candidate:** reuse one snapshot when both arms name the same
+experiment store by different paths. The same behaviour exists in M5-805's base command; not
+changed here.

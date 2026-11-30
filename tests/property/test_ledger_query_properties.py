@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -78,6 +79,30 @@ def test_parsing_is_total_and_never_echoes_an_argument(model: Any, value: Any) -
         parse_arguments(model, value)
     except LedgerQueryError as exc:
         assert CANARY not in str(exc)
+
+
+# Aware timestamps, weighted to both ends of the calendar where a UTC shift overflows (round 1,
+# B3): the shape check accepts them, so the property is that parsing either refuses as a query
+# error or yields a bound that really can be moved to UTC.
+_edges = st.one_of(
+    st.datetimes(min_value=datetime(9999, 12, 30)),
+    st.datetimes(max_value=datetime(1, 1, 2)),
+    st.datetimes(),
+)
+_offsets = st.integers(min_value=-1439, max_value=1439).map(
+    lambda minutes: timezone(timedelta(minutes=minutes))
+)
+stamps = st.builds(lambda moment, zone: moment.replace(tzinfo=zone).isoformat(), _edges, _offsets)
+
+
+@given(bound=st.sampled_from(["generated_after", "generated_before"]), stamp=stamps)
+def test_a_date_bound_parses_to_utc_or_refuses(bound: str, stamp: str) -> None:
+    try:
+        parsed = parse_arguments(FindForecastsArgs, {bound: stamp})
+    except LedgerQueryError as exc:
+        assert stamp not in str(exc)
+        return
+    getattr(parsed, bound).astimezone(timezone.utc)
 
 
 @pytest.fixture(scope="module")

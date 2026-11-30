@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -50,6 +51,14 @@ SWEEP: tuple[tuple[str, dict[str, Any]], ...] = (
     ("forecast_outcome", {"record_id": "rec-16"}),
     ("question_history", {"question_id": 113}),
     ("attribution_summary", {}),
+)
+
+
+# The same sweep on a configured session, which also serves compare_arms. Shadow source: the query
+# fixture has no shadow rows, and M5-805 reports that as an empty, labelled comparison.
+CONFIGURED_SWEEP: tuple[tuple[str, dict[str, Any]], ...] = (
+    *SWEEP,
+    ("compare_arms", {"source": "shadow"}),
 )
 
 
@@ -418,6 +427,19 @@ def test_bad_arguments_are_refused_without_echoing_them(query: LedgerQuery, argu
     assert CANARY not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "stamp", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-23:59"]
+)
+@pytest.mark.parametrize("bound", ["generated_after", "generated_before"])
+def test_a_date_bound_beyond_utc_is_refused_as_a_query_error(
+    query: LedgerQuery, bound: str, stamp: str
+) -> None:
+    """Round 1, B3: an aware timestamp that passes the shape check but overflows in UTC."""
+    with pytest.raises(LedgerQueryError, match="representable in UTC") as caught:
+        query.call("find_forecasts", {bound: stamp})
+    assert stamp not in str(caught.value)
+
+
 def test_an_unknown_tool_is_refused_without_echoing_its_name(query: LedgerQuery) -> None:
     with pytest.raises(LedgerQueryError) as caught:
         query.call(CANARY, {})
@@ -464,10 +486,15 @@ def _fingerprint(db: Path) -> dict[str, str | None]:
 
 
 def test_a_full_sweep_leaves_the_ledger_byte_identical(ledger: Path) -> None:
+    """All seven tools, compare_arms included (round 1, B4)."""
     before = _fingerprint(ledger)
-    session = LedgerQuery(ledger)
-    for name, arguments in SWEEP:
+    session = LedgerQuery(ledger, config=_paired._config())
+    called = set()
+    for name, arguments in CONFIGURED_SWEEP:
         session.call(name, arguments)
+        called.add(name)
+    assert called == {spec.name for spec in session.tool_specs()}
+    assert len(called) == 7
     assert _fingerprint(ledger) == before
 
 
@@ -586,3 +613,57 @@ def test_compare_arms_refuses_a_store_it_was_not_given(
     with pytest.raises(LedgerQueryError) as caught:
         session.call("compare_arms", {"source": "replay", "arm_a": CANARY, "arm_b": two_arms[1]})
     assert CANARY not in str(caught.value)
+
+
+_NO_SOCKET_PROGRAM = """
+import json, os, socket, sys
+from pathlib import Path
+attempts = []
+def trap(*args, **kwargs):
+    attempts.append(1)
+    raise OSError("outbound socket trapped")
+socket.getaddrinfo = trap
+socket.create_connection = trap
+socket.socket.connect = trap
+socket.socket.connect_ex = trap
+import yaml
+from whiskeyjack_bot.config import validate_config_data
+from whiskeyjack_bot.query.tools import LedgerQuery
+data = yaml.safe_load(Path("config.example.yaml").read_text(encoding="utf-8"))
+data["model"]["name"] = "openrouter/test-model"
+config = validate_config_data(data)
+before = "litellm" in sys.modules
+result = LedgerQuery(Path(sys.argv[1]), config=config).call("compare_arms", {"source": "shadow"})
+print(json.dumps({
+    "attempts": len(attempts),
+    "tool": result["tool"],
+    "litellm_before": before,
+    "litellm_after": "litellm" in sys.modules,
+}))
+"""
+
+
+def test_compare_arms_opens_no_socket_in_a_fresh_process(query_template: Path) -> None:
+    """Round 1, B1: litellm fetches its pricing map at import unless told not to.
+
+    A fresh interpreter, because the suite's conftest sets the variable for every test and
+    every subprocess it starts, which is exactly what hid this. Sockets are trapped in-process:
+    the trap counts an attempt and refuses it, so nothing leaves the machine either way.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "LITELLM_LOCAL_MODEL_COST_MAP"}
+    completed = subprocess.run(
+        [sys.executable, "-c", _NO_SOCKET_PROGRAM, str(query_template)],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=ROOT,
+        env=env,
+    )
+    outcome = json.loads(completed.stdout.strip().splitlines()[-1])
+    # The import happens inside the call, so the call is what is witnessed (vacuity guard).
+    assert outcome == {
+        "attempts": 0,
+        "tool": "compare_arms",
+        "litellm_before": False,
+        "litellm_after": True,
+    }

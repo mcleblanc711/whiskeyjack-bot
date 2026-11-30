@@ -38,6 +38,7 @@ argument: an unknown record id is refused by a constant sentence.
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -739,6 +740,11 @@ class LedgerQuery:
         (``docs/M1-NOTES.md``, M5-809 "Deviation"). Deferring the import keeps them out of every
         other tool's import graph. Nothing on this path calls them.
         """
+        # Before the import: litellm, which the pinned SDK imports, fetches its pricing map over
+        # HTTP at import time unless told to use the bundled copy (round 1, B1). The deployed
+        # units set the same variable (deploy/systemd/*.service); a server launched by an MCP
+        # client has no unit, so it is set here, unconditionally: a query never opens a socket.
+        os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
         from whiskeyjack_bot.experiment.arm_store import open_store_readonly
         from whiskeyjack_bot.experiment.errors import ExperimentError
         from whiskeyjack_bot.experiment.paired_read import read_replay, read_shadow, render

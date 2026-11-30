@@ -22,6 +22,8 @@ here prints; the CLI writes its own diagnostics to standard error before the ser
 
 from __future__ import annotations
 
+import logging
+import sys
 from typing import Any, Final
 
 import anyio
@@ -104,6 +106,38 @@ async def _serve(server: Server[Any]) -> None:
         await server.run(read_stream, write_stream, server.create_initialization_options())
 
 
+WITHHELD_DIAGNOSTIC: Final = "detail withheld (an SDK diagnostic can echo a request value)"
+
+
+class _WithheldFormatter(logging.Formatter):
+    """Renders every record as its level, its logger and a constant: never its message.
+
+    The SDK logs request content in its own diagnostics, pre-formatted into the message before
+    any filter sees it: ``Tool '<name>' not listed``, and ``Failed to validate request: <e>``,
+    whose pydantic text quotes the request (round 1, B2). Most go through the **root** logger,
+    so no per-logger filter reaches them. The record's arguments, message and traceback are
+    therefore never rendered at all.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return f"{record.levelname} {record.name}: {WITHHELD_DIAGNOSTIC}"
+
+
+def withhold_diagnostics() -> None:
+    """Route every log record and warning of this process to stderr as a constant line.
+
+    Process-wide, so it is called only by :func:`serve_stdio`, in the server process: the one
+    place where everything logged is reachable from a client's request.
+    """
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_WithheldFormatter())
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.WARNING)
+    logging.captureWarnings(True)
+
+
 def serve_stdio(query: LedgerQuery) -> None:
     """Serve ``query`` over standard input and output until the client disconnects."""
+    withhold_diagnostics()
     anyio.run(_serve, build_server(query))
