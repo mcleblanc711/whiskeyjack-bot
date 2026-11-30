@@ -38,6 +38,19 @@ platform number twice. The latest posted version is the subject; an earlier post
 test-tournament record never supersedes an included one (review round 1). No live question has
 a second version today.
 
+**The sources block (M5-807).** Per provider and per publisher class: documents supplied,
+distinct documents cited, the citation rate, and score summaries of forecasts with and without
+a cited document of that bucket, plus the forecasts whose load-bearing facts cite only the
+question background and those with a recorded evidence gap. Every supplied document lands in
+exactly one provider row and exactly one class row; a document the store cannot vouch for lands
+in a reserved bucket (``unstored``, ``hash_mismatch``) rather than being attributed to a
+provider, and every document is ``unlabelled`` until a publisher-class labeller exists (M1-369).
+Which documents were cited comes from :func:`query.citations.join_citations`, the one join.
+The block is **observational** and says so in its own ``statement``: a source class is present
+for reasons correlated with the question, so effects are left to the paired arms (D63).
+``records.jsonl`` carries each record's supplied entries -- ids, hashes, bucket, class and
+whether it was cited, never a title, URL or publisher -- so every count reconciles with it.
+
 Error hygiene follows ``ExportError``: a :class:`ReportError` never echoes a stored value.
 Collaborators' errors are re-raised with their own already-sanitized messages (``show.py``'s
 pattern). Filesystem paths are the settled M1-401 carve-out and are rendered.
@@ -76,6 +89,10 @@ from whiskeyjack_bot.platform_scores import (
     PLATFORM_METRICS,
     PlatformMetric,
 )
+from whiskeyjack_bot.query.citations import claims_of, join_citations
+from whiskeyjack_bot.query.errors import LedgerQueryError
+from whiskeyjack_bot.research.model import ResearchDocument, RetrievalProvider
+from whiskeyjack_bot.research.store import StoreError, load_stored_documents
 from whiskeyjack_bot.resolution import RESOLUTION_KINDS
 from whiskeyjack_bot.scoring import LOCAL_METRICS
 from whiskeyjack_bot.tournament_state import TournamentError, events
@@ -83,7 +100,9 @@ from whiskeyjack_bot.tournament_state import TournamentError, events
 if TYPE_CHECKING:
     from pathlib import Path
 
-REPORT_SCHEMA_VERSION: Final = 1
+# 2: the sources block in report.json and the per-record source entries in records.jsonl
+# (M5-807).
+REPORT_SCHEMA_VERSION: Final = 2
 
 RECORDS_FILENAME: Final = "records.jsonl"
 REPORT_FILENAME: Final = "report.json"
@@ -175,8 +194,56 @@ WarningCode = Literal[
     "unknown_model_cost",
     "resolved_unscored",
     "stale_score_rows",
+    "unattributed_sources",
 ]
 WARNING_CODES: Final[tuple[WarningCode, ...]] = get_args(WarningCode)
+
+# ── the sources block's vocabulary (M5-807) ──
+# A supplied document the store does not hold (no document_id, or an id no stored row has), and
+# one whose stored bytes are not the bytes the forecast recorded. Neither is attributed to a
+# provider: the provider is a property of the stored run, and the store cannot vouch for these.
+UNSTORED: Final = "unstored"
+HASH_MISMATCH: Final = "hash_mismatch"
+RESERVED_PROVIDER_BUCKETS: Final[tuple[str, ...]] = (UNSTORED, HASH_MISMATCH)
+_RETRIEVAL_PROVIDERS: Final[frozenset[str]] = frozenset(get_args(RetrievalProvider))
+_PROVIDER_BUCKETS: Final[frozenset[str]] = _RETRIEVAL_PROVIDERS | frozenset(
+    RESERVED_PROVIDER_BUCKETS
+)
+
+# The class of every document no labeller has classified. Until M1-369 registers a labeller,
+# that is every document; a reserved-bucket document is never labelled (there is no stored
+# document to label).
+UNLABELLED: Final = "unlabelled"
+PublisherClassLabeller = Callable[[ResearchDocument], str]
+# The name of the labeller the report applies, carried in report.json's parameters. None until
+# M1-369: a class row keyed `unlabelled` then holds every document, by construction.
+PUBLISHER_CLASS_LABELLER: Final[str | None] = None
+_LABELLER: Final[PublisherClassLabeller | None] = None
+
+# How a record's load-bearing facts relate to the question background (M1-362, D55): `all`
+# when it has at least one and every one cites only the background, `some` when at least one
+# does but not all, `none` otherwise. AC2's count is `all` -- the stricter reading.
+BackgroundReading = Literal["all", "some", "none"]
+_BACKGROUND_READINGS: Final[frozenset[str]] = frozenset(get_args(BackgroundReading))
+
+SOURCE_DIMENSIONS: Final[tuple[str, ...]] = ("provider", "publisher_class")
+SOURCES_STATEMENT: Final = (
+    "associations, not effects: a document of a provider or class is supplied and cited for "
+    "reasons correlated with the question (its type, topic, and how much has been written "
+    "about it), so a score difference between forecasts with and without a cited document of "
+    "a bucket describes the forecasts, not what the bucket did to them; the effect of a source "
+    "class is measured only by the paired replay arms (D63)"
+)
+BACKGROUND_ONLY_RULE: Final = (
+    "background_only_all counts forecasts with at least one load-bearing fact whose every "
+    "load-bearing fact cites only the question background; background_only_any counts those "
+    "with at least one such fact"
+)
+DISTINCT_BY: Final = "content_sha256"
+SAMPLE_UNIT: Final = (
+    "forecast: a row's n is the number of included forecasts supplied at least one document of "
+    "the bucket, because documents cluster within forecasts"
+)
 
 _WARNING_MESSAGES: Final[dict[WarningCode, str]] = {
     "small_sample": (
@@ -198,6 +265,10 @@ _WARNING_MESSAGES: Final[dict[WarningCode, str]] = {
     "stale_score_rows": (
         "score rows citing an observation that is no longer the record's latest; excluded from "
         "every summary"
+    ),
+    "unattributed_sources": (
+        "supplied documents in the unstored or hash_mismatch bucket: the store cannot vouch "
+        "for them, so they are attributed to no provider"
     ),
 }
 
@@ -287,6 +358,46 @@ class AttributionRow:
     @property
     def included(self) -> bool:
         return self.exclusion is None
+
+
+@dataclass(frozen=True)
+class SuppliedSource:
+    """One document a forecast was supplied, as the sources block counts it (M5-807).
+
+    Identifiers and digests only: no title, URL or publisher, which are provider text (AC4).
+    ``provider`` is the stored run's provider or a reserved bucket; ``cited`` is the join's.
+    """
+
+    source_id: str
+    content_sha256: str
+    provider: str
+    publisher_class: str
+    cited: bool
+
+
+@dataclass(frozen=True)
+class SourceFacts:
+    """What the sources block reads about one record, beside its :class:`RecordFacts`.
+
+    Kept apart from ``RecordFacts`` so the readers that never look at sources (the experiment
+    population, the replay runner, the paired read, the query tools) do not pay a document
+    read per record (M5-807 notes).
+    """
+
+    record_id: str
+    supplied: tuple[SuppliedSource, ...]
+    load_bearing_background_only: BackgroundReading
+    unsupplied_citations: int
+
+
+@dataclass(frozen=True)
+class DerivedReport:
+    """The report as derived from one ledger snapshot, before anything is written."""
+
+    rows: tuple[AttributionRow, ...]
+    records: bytes
+    records_sha256: str
+    summary: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -650,8 +761,164 @@ def _axis(axis: Axis, rows: Sequence[AttributionRow]) -> dict[str, Any]:
     }
 
 
+def _is_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _require_source_facts(item: SourceFacts) -> None:
+    """Refuse source facts that could not have come out of a valid ledger (see
+    :func:`_require_consistent`): the pure layer states its own preconditions."""
+    if type(item) is not SourceFacts:
+        raise ReportError("a record's source facts are not source facts")
+    if item.load_bearing_background_only not in _BACKGROUND_READINGS:
+        raise ReportError("a record's background reading is not a recognized reading")
+    if type(item.unsupplied_citations) is not int or item.unsupplied_citations < 0:
+        raise ReportError("an unsupplied citation count is not a non-negative integer")
+    if type(item.supplied) is not tuple:
+        raise ReportError("a record's supplied sources are not a sequence")
+    seen: set[str] = set()
+    for source in item.supplied:
+        if type(source) is not SuppliedSource:
+            raise ReportError("a supplied source is not a supplied source")
+        if type(source.source_id) is not str or not source.source_id:
+            raise ReportError("a supplied source id is not a non-empty string")
+        if source.source_id in seen:
+            raise ReportError("a record's supplied sources repeat an id")
+        seen.add(source.source_id)
+        if not _is_sha256(source.content_sha256):
+            raise ReportError("a supplied source's content hash is not a sha256 digest")
+        if type(source.provider) is not str or source.provider not in _PROVIDER_BUCKETS:
+            raise ReportError("a supplied source's provider is not a recognized provider")
+        if type(source.publisher_class) is not str or not source.publisher_class.strip():
+            raise ReportError("a supplied source's publisher class is not a non-blank string")
+        if source.provider in RESERVED_PROVIDER_BUCKETS and source.publisher_class != UNLABELLED:
+            raise ReportError("an unattributed source carries a publisher class")
+        if type(source.cited) is not bool:
+            raise ReportError("a supplied source's cited flag is not a boolean")
+
+
+def _source_index(
+    rows: Sequence[AttributionRow], sources: Sequence[SourceFacts]
+) -> dict[str, SourceFacts]:
+    """``sources`` keyed by record id, refused unless it covers exactly the report's records."""
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, (list, tuple)):
+        raise ReportError("the source facts are not a sequence")
+    index: dict[str, SourceFacts] = {}
+    for item in sources:
+        _require_source_facts(item)
+        if item.record_id in index:
+            raise ReportError("two source facts name one record")
+        index[item.record_id] = item
+    if set(index) != {row.facts.record_id for row in rows}:
+        raise ReportError("the source facts do not cover exactly the report's records")
+    return index
+
+
+def _bucket_rows(
+    dimension: str, included: Sequence[AttributionRow], index: dict[str, SourceFacts]
+) -> list[dict[str, Any]]:
+    """One row per bucket of ``dimension`` seen among the included records' supplied sources.
+
+    Every supplied entry is counted in exactly one bucket: the bucket is a single field of
+    the entry. A row's ``n`` is forecasts, not documents (see :data:`SAMPLE_UNIT`).
+    """
+    supplied: dict[str, int] = {}
+    cited: dict[str, int] = {}
+    cited_hashes: dict[str, set[str]] = {}
+    forecasts: dict[str, set[str]] = {}
+    with_cited: dict[str, set[str]] = {}
+    for row in included:
+        record_id = row.facts.record_id
+        for source in index[record_id].supplied:
+            bucket = source.provider if dimension == "provider" else source.publisher_class
+            supplied[bucket] = supplied.get(bucket, 0) + 1
+            forecasts.setdefault(bucket, set()).add(record_id)
+            cited.setdefault(bucket, 0)
+            cited_hashes.setdefault(bucket, set())
+            with_cited.setdefault(bucket, set())
+            if source.cited:
+                cited[bucket] += 1
+                cited_hashes[bucket].add(source.content_sha256)
+                with_cited[bucket].add(record_id)
+    result: list[dict[str, Any]] = []
+    for bucket in sorted(supplied):
+        members = [row for row in included if row.facts.record_id in with_cited[bucket]]
+        others = [row for row in included if row.facts.record_id not in with_cited[bucket]]
+        n = len(forecasts[bucket])
+        result.append(
+            {
+                "key": {dimension: bucket},
+                "n": n,
+                "small_sample": n < SMALL_SAMPLE_THRESHOLD,
+                "supplied": supplied[bucket],
+                "cited": cited[bucket],
+                "distinct_cited": len(cited_hashes[bucket]),
+                "citation_rate": cited[bucket] / supplied[bucket],
+                "with_cited": {"records": len(members), "scores": _score_cells(members)},
+                "without_cited": {"records": len(others), "scores": _score_cells(others)},
+            }
+        )
+    return result
+
+
+def sources_block(rows: Sequence[AttributionRow], sources: Sequence[SourceFacts]) -> dict[str, Any]:
+    """The report's sources block over the **included** records (M5-807).
+
+    Pure and order-independent. ``sources`` must hold exactly one :class:`SourceFacts` per
+    row. Distinct counts (``distinct_cited``) are distinct content hashes and do not add
+    across rows; ``supplied`` and ``cited`` do, and each sums over a dimension's rows to its
+    total, because every entry sits in exactly one bucket of each dimension.
+    """
+    index = _source_index(rows, sources)
+    included = [row for row in rows if row.included]
+    entries = [source for row in included for source in index[row.facts.record_id].supplied]
+    readings = [index[row.facts.record_id].load_bearing_background_only for row in included]
+    return {
+        "statement": SOURCES_STATEMENT,
+        "parameters": {
+            "distinct_by": DISTINCT_BY,
+            "sample_unit": SAMPLE_UNIT,
+            "publisher_class_labeller": PUBLISHER_CLASS_LABELLER,
+            "unlabelled_class": UNLABELLED,
+            "reserved_provider_buckets": list(RESERVED_PROVIDER_BUCKETS),
+            "background_only_rule": BACKGROUND_ONLY_RULE,
+        },
+        "totals": {
+            "forecasts": len(included),
+            "supplied": len(entries),
+            "cited": sum(1 for source in entries if source.cited),
+            "distinct_cited": len({source.content_sha256 for source in entries if source.cited}),
+            "unsupplied_citations": sum(
+                index[row.facts.record_id].unsupplied_citations for row in included
+            ),
+            "background_only_all": sum(1 for reading in readings if reading == "all"),
+            "background_only_any": sum(1 for reading in readings if reading != "none"),
+            "evidence_gap_forecasts": sum(1 for row in included if row.facts.evidence_gaps),
+        },
+        "providers": _bucket_rows("provider", included, index),
+        "publisher_classes": _bucket_rows("publisher_class", included, index),
+    }
+
+
+def _source_cells(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every cell of the sources block that carries an ``n``: the rows and their scores."""
+    cells: list[dict[str, Any]] = []
+    for dimension in ("providers", "publisher_classes"):
+        for row in block[dimension]:
+            cells.append(row)
+            cells.extend(row["with_cited"]["scores"])
+            cells.extend(row["without_cited"]["scores"])
+    return cells
+
+
 def _warnings(
-    rows: Sequence[AttributionRow], axes: Sequence[dict[str, Any]]
+    rows: Sequence[AttributionRow],
+    axes: Sequence[dict[str, Any]],
+    sources: dict[str, Any],
 ) -> list[dict[str, Any]]:
     small = sum(
         1
@@ -659,13 +926,18 @@ def _warnings(
         for group in axis["groups"]
         for cell in [*group["scores"], *group["calibration"]["bins"]]
         if 0 < cell["n"] < SMALL_SAMPLE_THRESHOLD
-    )
+    ) + sum(1 for cell in _source_cells(sources) if 0 < cell["n"] < SMALL_SAMPLE_THRESHOLD)
     counts: dict[WarningCode, int] = {
         "small_sample": small,
         "overlapping_axes": len(OVERLAPPING_AXES),
         "unknown_model_cost": sum(1 for row in rows if row.facts.model_cost_usd is None),
         "resolved_unscored": sum(1 for row in rows if row.state == "resolved_unscored"),
         "stale_score_rows": sum(row.facts.stale_score_rows for row in rows),
+        "unattributed_sources": sum(
+            row["supplied"]
+            for row in sources["providers"]
+            if row["key"]["provider"] in RESERVED_PROVIDER_BUCKETS
+        ),
     }
     return [
         {"code": code, "count": counts[code], "message": _WARNING_MESSAGES[code]}
@@ -675,15 +947,22 @@ def _warnings(
 
 
 def build_report(
-    rows: Sequence[AttributionRow], *, ledger_schema_version: int, records_sha256: str
+    rows: Sequence[AttributionRow],
+    *,
+    sources: Sequence[SourceFacts],
+    ledger_schema_version: int,
+    records_sha256: str,
 ) -> dict[str, Any]:
-    """The summary: population, one block per axis, and warnings. Every key is static.
+    """The summary: population, one block per axis, the sources block, and warnings.
 
     Every group is computed over **included** records only. No field anywhere sums across the
     groups of an axis -- on an overlapping axis that total would count records twice.
+    ``sources`` is required: a caller that builds the summary without it would publish a
+    report missing the block its schema version promises.
     """
     included = [row for row in rows if row.included]
     axes = [_axis(axis, included) for axis in AXES]
+    block = sources_block(rows, sources)
     return {
         "report_schema_version": REPORT_SCHEMA_VERSION,
         "ledger_schema_version": ledger_schema_version,
@@ -706,7 +985,8 @@ def build_report(
             "states": _state_counts(included),
         },
         "axes": axes,
-        "warnings": _warnings(included, axes),
+        "sources": block,
+        "warnings": _warnings(included, axes, block),
     }
 
 
@@ -767,11 +1047,36 @@ def record_row(row: AttributionRow) -> dict[str, Any]:
     }
 
 
-def render_records(rows: Sequence[AttributionRow]) -> bytes:
-    """``records.jsonl``: one canonical JSON object per line, trailing newline on the last."""
-    return "".join(f"{_canonical(record_row(row), 'a report record')}\n" for row in rows).encode(
-        "utf-8"
-    )
+def source_row(item: SourceFacts) -> dict[str, Any]:
+    """A record's source fields in ``records.jsonl`` (M5-807): ids and digests, never text."""
+    return {
+        "supplied_sources": [
+            {
+                "source_id": source.source_id,
+                "content_sha256": source.content_sha256,
+                "provider": source.provider,
+                "publisher_class": source.publisher_class,
+                "cited": source.cited,
+            }
+            for source in item.supplied
+        ],
+        "load_bearing_background_only": item.load_bearing_background_only,
+        "unsupplied_citations": item.unsupplied_citations,
+    }
+
+
+def render_records(rows: Sequence[AttributionRow], *, sources: Sequence[SourceFacts]) -> bytes:
+    """``records.jsonl``: one canonical JSON object per line, trailing newline on the last.
+
+    Each line is :func:`record_row` plus :func:`source_row`, so the sources block's counts
+    reconcile with the file line by line.
+    """
+    index = _source_index(rows, sources)
+    lines = [
+        _canonical({**record_row(row), **source_row(index[row.facts.record_id])}, "a report record")
+        for row in rows
+    ]
+    return "".join(f"{line}\n" for line in lines).encode("utf-8")
 
 
 def _canonical(payload: object, what: str) -> str:
@@ -788,7 +1093,7 @@ def _wrap(call: Callable[[], Any], what: str) -> Any:
     """Run a collaborator's verified read, re-raising its own sanitized error as ours."""
     try:
         return call()
-    except (ForecastRecordError, LifecycleError) as exc:
+    except (ForecastRecordError, LifecycleError, StoreError, LedgerQueryError) as exc:
         raise ReportError(f"{what}: {exc}") from None
 
 
@@ -933,6 +1238,102 @@ def _category_order(category: tuple[int, str | None]) -> tuple[int, str]:
     return (category[0], "" if category[1] is None else category[1])
 
 
+def _publisher_class(document: ResearchDocument) -> str:
+    """The class of a stored, hash-matched document: the labeller's, else ``unlabelled``.
+
+    The seam M1-369 fills. A labeller's answer is refused unless it is a non-blank string,
+    so a class row is never keyed on something the report cannot render.
+    """
+    if _LABELLER is None:
+        return UNLABELLED
+    label = _LABELLER(document)
+    if type(label) is not str or not label.strip():
+        raise ReportError("a publisher-class labeller returned a non-blank-string class")
+    return label
+
+
+def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceFacts:
+    """Read one record's supplied sources and what its claims cite, through verified readers.
+
+    The record through ``read_forecast_record`` (``forecast_sha256`` re-verified), which
+    document was cited through :func:`query.citations.join_citations` (the one join), and
+    each stored document with its run's provider through
+    :func:`research.store.load_stored_documents` (identifier-only SQL, then the validating
+    loaders). A supplied document lands in :data:`UNSTORED` when the store does not hold its
+    id, and in :data:`HASH_MISMATCH` when the stored bytes are not the recorded bytes.
+    """
+    record = _wrap(lambda: read_forecast_record(connection, record_id), "a forecast record")
+    claims = _wrap(lambda: claims_of(record.forecast), "a forecast record")
+    join = _wrap(
+        lambda: join_citations([source.source_id for source in record.sources], claims),
+        "a forecast record",
+    )
+    stored = _wrap(
+        lambda: load_stored_documents(
+            connection,
+            [source.document_id for source in record.sources if source.document_id is not None],
+        ),
+        "a research document",
+    )
+    supplied: list[SuppliedSource] = []
+    for source, use in zip(record.sources, join.sources, strict=True):
+        found = None if source.document_id is None else stored.get(source.document_id)
+        if found is None:
+            provider, publisher_class = UNSTORED, UNLABELLED
+        elif found.document.content_sha256 != source.content_sha256:
+            provider, publisher_class = HASH_MISMATCH, UNLABELLED
+        else:
+            if found.provider not in _RETRIEVAL_PROVIDERS:
+                raise ReportError("a stored research run names an unrecognized provider")
+            provider, publisher_class = found.provider, _publisher_class(found.document)
+        supplied.append(
+            SuppliedSource(
+                source_id=source.source_id,
+                content_sha256=source.content_sha256,
+                provider=provider,
+                publisher_class=publisher_class,
+                cited=use.cited,
+            )
+        )
+    facts_claims = sum(1 for claim in claims if claim.section == "load_bearing_fact")
+    background_only = sum(
+        1 for location in join.background_only if location.section == "load_bearing_fact"
+    )
+    reading: BackgroundReading = "none"
+    if facts_claims and background_only == facts_claims:
+        reading = "all"
+    elif background_only:
+        reading = "some"
+    return SourceFacts(
+        record_id=record.record_id,
+        supplied=tuple(supplied),
+        load_bearing_background_only=reading,
+        unsupplied_citations=len(join.unsupplied),
+    )
+
+
+def derive_report(connection: sqlite3.Connection) -> DerivedReport:
+    """Derive ``records.jsonl`` and the summary from an open ledger connection.
+
+    The **one** path from a ledger to a report: :func:`write_report` writes what this returns
+    and the ledger query tool ``attribution_summary`` (M5-809) returns its summary, so the
+    two cannot diverge. The caller owns the transaction that makes the reads one snapshot.
+    """
+    identifiers = _record_ids(connection)
+    facts = [read_facts(connection, record_id) for record_id in identifiers]
+    sources = [read_source_facts(connection, record_id) for record_id in identifiers]
+    rows = classify(facts)
+    records = render_records(rows, sources=sources)
+    records_sha256 = hashlib.sha256(records).hexdigest()
+    summary = build_report(
+        rows,
+        sources=sources,
+        ledger_schema_version=LEDGER_SCHEMA_VERSION,
+        records_sha256=records_sha256,
+    )
+    return DerivedReport(rows=rows, records=records, records_sha256=records_sha256, summary=summary)
+
+
 def write_report(
     ledger_path: Path, destination: Path, *, now: datetime | None = None
 ) -> ReportResult:
@@ -952,7 +1353,7 @@ def write_report(
         except sqlite3.Error:
             raise ReportError(f"cannot read ledger database at {ledger_path}") from None
         try:
-            facts = [read_facts(connection, record_id) for record_id in _record_ids(connection)]
+            derived = derive_report(connection)
         finally:
             # Nothing to commit on a read-only connection; a failure to end the read must
             # not mask the report's own outcome.
@@ -963,12 +1364,10 @@ def write_report(
     finally:
         connection.close()
 
-    rows = classify(facts)
-    records = render_records(rows)
-    records_sha256 = hashlib.sha256(records).hexdigest()
-    summary = build_report(
-        rows, ledger_schema_version=LEDGER_SCHEMA_VERSION, records_sha256=records_sha256
-    )
+    rows = derived.rows
+    records = derived.records
+    records_sha256 = derived.records_sha256
+    summary = derived.summary
     report = f"{_canonical(summary, 'the report')}\n".encode()
     manifest = {
         "report_schema_version": REPORT_SCHEMA_VERSION,

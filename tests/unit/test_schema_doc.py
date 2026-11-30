@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 import pytest
-from report_rows import build_ledger
+from source_rows import build_source_ledger
 
 import whiskeyjack_bot.ledger as ledger_module
 from whiskeyjack_bot.export import export_ledger
@@ -391,7 +391,9 @@ def test_the_export_manifest_fields_are_documented_and_nothing_else(
 @pytest.fixture(scope="module")
 def report_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     root = tmp_path_factory.mktemp("schema-doc-report")
-    ledger = build_ledger(root / "ledger.sqlite3")
+    # The sources fixture (M5-807): the report fixture plus records that reach every source
+    # bucket, so every sources-block path is populated and the equality below is not vacuous.
+    ledger = build_source_ledger(root / "ledger.sqlite3")
     write_report(ledger, root / "report")
     return root / "report"
 
@@ -401,7 +403,12 @@ def test_the_records_jsonl_fields_are_documented_and_nothing_else(report_dir: Pa
     for line in (report_dir / RECORDS_FILENAME).read_text("utf-8").splitlines():
         observed |= _paths(json.loads(line))
     # Non-vacuity: the fixture populates every array and the nullable object.
-    assert {"scores[].metric", "source_categories[].slug", "resolution.kind"} <= observed
+    assert {
+        "scores[].metric",
+        "source_categories[].slug",
+        "resolution.kind",
+        "supplied_sources[].provider",
+    } <= observed
     assert _field_rows(_section(f"`{RECORDS_FILENAME}`")) == observed
 
 
@@ -413,6 +420,8 @@ def test_the_report_json_fields_are_documented_and_nothing_else(report_dir: Path
         "axes[].groups[].key.category_id",
         "warnings[].code",
         "population.excluded.<exclusion>",
+        "sources.providers[].with_cited.scores[].mean",
+        "sources.publisher_classes[].without_cited.scores[].mean",
     } <= observed
     assert _field_rows(_section(f"`{REPORT_FILENAME}`")) == observed
 
@@ -423,7 +432,7 @@ def test_the_report_manifest_fields_are_documented_and_nothing_else(report_dir: 
 
 
 def test_the_report_contract_names_every_state_axis_and_warning() -> None:
-    contract = _section("Report contract (`REPORT_SCHEMA_VERSION` 1)")
+    contract = _section("Report contract (`REPORT_SCHEMA_VERSION` 2)")
     for name in (*STATES, *AXES):
         assert f"`{name}`" in contract, name
     (warning_row,) = [

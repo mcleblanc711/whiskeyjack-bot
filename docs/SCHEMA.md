@@ -54,12 +54,12 @@ and bumping one never bumps another.
 | `MODEL_OUTPUT_SCHEMA_VERSION` | `1.0.0` | `forecast/artifacts.py:MODEL_OUTPUT_SCHEMA_VERSION` | The raw model-output artifact (`forecast_records.raw_output_path`). |
 | `SNAPSHOT_SCHEMA_VERSION` | `1.0.0` | `metaculus/snapshots.py:SNAPSHOT_SCHEMA_VERSION` | Question snapshot files written by `questions fetch` and the tournament worker. |
 | `EXPORT_SCHEMA_VERSION` | `1` | `export.py:EXPORT_SCHEMA_VERSION` | The export contract below. |
-| `REPORT_SCHEMA_VERSION` | `1` | `report.py:REPORT_SCHEMA_VERSION` | The report contract below. |
+| `REPORT_SCHEMA_VERSION` | `2` | `report.py:REPORT_SCHEMA_VERSION` | The report contract below. 2 (M5-807): the sources block in `report.json` and each record's supplied sources in `records.jsonl`. |
 | `REGISTRY_SCHEMA_VERSION` | `1` | `research/locales.py:REGISTRY_SCHEMA_VERSION` | The `schema_version` the locale registry (`config/locales.yaml`, M1-356) must declare. Not hashed into anything: a lens run records the registry file's own sha256. |
 | `ARM_SPEC_SCHEMA_VERSION` | `1.0.0` | `experiment/spec.py:ARM_SPEC_SCHEMA_VERSION` | The `spec_schema_version` a replay arm spec (M5-806) must declare. Part of the hashed spec, so it is inside every `arm_sha256`. |
 | `EXPERIMENT_STORE_SCHEMA_VERSION` | `1` | `experiment/arm_store.py:EXPERIMENT_STORE_SCHEMA_VERSION` | The experiment store's own schema (M5-806), recorded in its `experiment_schema` table with the checksum of `experiment/store_schema_001.sql`. A separate file from the ledger, never migrated by `init-ledger`; see [Experiment store](#experiment-store-experiment_store_schema_version-1). |
 | `PAIRED_REPORT_SCHEMA_VERSION` | `1` | `experiment/paired.py:PAIRED_REPORT_SCHEMA_VERSION` | The paired arm report contract below (M5-805): `pairs.jsonl`, `paired.json` and their manifest. |
-| `QUERY_SCHEMA_VERSION` | `1` | `query/tools.py:QUERY_SCHEMA_VERSION` | The ledger query tools' responses (M5-809, D66), served over MCP by `mcp-serve`; see [Query tools](#query-tools-query_schema_version-1). Stored nowhere: a response is derived on every call. |
+| `QUERY_SCHEMA_VERSION` | `2` | `query/tools.py:QUERY_SCHEMA_VERSION` | The ledger query tools' responses (M5-809, D66), served over MCP by `mcp-serve`; see [Query tools](#query-tools-query_schema_version-2). Stored nowhere: a response is derived on every call. 2 (M5-807): `attribution_summary` carries the report's sources block. |
 
 The prompt's own version (the H1 of the prompt file) and each score's
 `implementation_version` are data, stored per row, not constants: see
@@ -554,7 +554,7 @@ snapshot; never mutates the `.db` or `-wal`.
 | `tables[].row_count` | Rows exported. |
 | `tables[].sha256` | Digest of the file's bytes. |
 
-## Report contract (`REPORT_SCHEMA_VERSION` 1)
+## Report contract (`REPORT_SCHEMA_VERSION` 2)
 
 `whiskeyjack-bot report --config PATH [--output DIR]` (`report.py:write_report`, M5-804). The
 attribution report dataset: outcomes grouped by the attribution axes, with counts,
@@ -598,12 +598,34 @@ calibration bins and score summaries, every cell carrying its `n` and a small-sa
   nearest the decimal tenths, and a probability equal to an edge lies in the bin that edge
   opens (0.3 lies in `[0.3, 0.4)`). Multiple choice, numeric and discrete calibration is out of
   scope.
-- **Small samples.** Every score cell, calibration block and bin carries `n` and
+- **Small samples.** Every score cell, calibration block, bin and source row carries `n` and
   `small_sample` (`n < report.py:SMALL_SAMPLE_THRESHOLD`, 30). It is a flag on a descriptive
   number, not a significance test.
 - **Cost** is `forecast_records.cost_usd` only: known and unknown counts and the sum of the
   known. Budget reservations and settlements (the journal) are not attributed per record.
-- **Never shown:** the community aggregate.
+- **Sources** (M5-807, `report.py:sources_block`), over included records. Every document a
+  forecast was supplied is one entry, and each entry sits in **exactly one** provider bucket and
+  **exactly one** publisher-class bucket. The provider is the stored run's
+  (`research/model.py:RetrievalProvider`), or `unstored` (no `document_id`, or one the store
+  does not hold), or `hash_mismatch` (the stored bytes are not the recorded bytes): a provider
+  is never attributed to a document the store cannot vouch for. The class is the publisher-class
+  labeller's (`report.py:PUBLISHER_CLASS_LABELLER`, none until M1-369), so every document is
+  `unlabelled` today, and an unattributed one always is. Which documents were cited comes from
+  `query/citations.py:join_citations`. `distinct_cited` counts distinct `content_sha256`
+  (identical bytes are one document; syndicated copies with different bytes are not collapsed
+  until M1-321) and does **not** add across rows; `supplied` and `cited` do. A row's `n` is
+  the forecasts supplied at least one document of the bucket -- documents cluster within
+  forecasts, so a document count would overstate the sample -- and it carries `small_sample`
+  like every other cell. `with_cited` and `without_cited` split the included forecasts by
+  whether any document of the bucket was cited, with score cells built like the axes'.
+  `background_only_all` counts forecasts with at least one load-bearing fact, every one of
+  which cites only the question background (the stricter reading of M5-807's AC2);
+  `background_only_any` counts those with at least one. **The block states associations, not
+  effects**, in its own `statement` field: a source is supplied and cited for reasons
+  correlated with the question, and the effect of a source class is measured only by the
+  paired replay arms (D63).
+- **Never shown:** the community aggregate, and no document's title, text, URL or publisher
+  (`records.jsonl` carries ids and digests only; a URL slug can carry a headline).
 
 Paths below use `[]` for an array element. Keys under a `states` object are the nine
 `RecordState` members, written `<state>`; keys under `excluded` are the `report.py:Exclusion`
@@ -655,6 +677,14 @@ members, written `<exclusion>`.
 | `included` | False for an excluded record. |
 | `exclusion` | `test_tournament`, or null. |
 | `state` | The record's `RecordState`. |
+| `supplied_sources` | Every document the forecast was supplied, in supplied order (M5-807). |
+| `supplied_sources[].source_id` | The id the forecast's claims cite it by. |
+| `supplied_sources[].content_sha256` | The recorded digest of its bytes. |
+| `supplied_sources[].provider` | Its provider bucket: the stored run's provider, `unstored` or `hash_mismatch`. |
+| `supplied_sources[].publisher_class` | Its publisher-class bucket; `unlabelled` until M1-369. |
+| `supplied_sources[].cited` | True when at least one claim cites it. |
+| `load_bearing_background_only` | `all`, `some` or `none`: how many load-bearing facts cite only the question background. |
+| `unsupplied_citations` | Citations of an id that was neither supplied nor the background. |
 
 ### `report.json`
 
@@ -722,9 +752,101 @@ members, written `<exclusion>`.
 | `axes[].groups[].model_cost.known` | Records with a known cost. |
 | `axes[].groups[].model_cost.unknown` | Records whose cost is unknown. |
 | `axes[].groups[].model_cost.known_sum_usd` | `fsum` of the known costs, or null when none is known. |
+| `sources` | The sources block (M5-807): what was supplied and what was cited, per provider and per publisher class. |
+| `sources.statement` | The block's own reading: associations, not effects. |
+| `sources.parameters` | The block's fixed rules. |
+| `sources.parameters.distinct_by` | `content_sha256`: what makes two cited documents one. |
+| `sources.parameters.sample_unit` | Why a row's `n` counts forecasts. |
+| `sources.parameters.publisher_class_labeller` | The labeller applied, or null (every document `unlabelled`). |
+| `sources.parameters.unlabelled_class` | `unlabelled`. |
+| `sources.parameters.reserved_provider_buckets` | `unstored` and `hash_mismatch`. |
+| `sources.parameters.background_only_rule` | The two background-only readings, in words. |
+| `sources.totals` | Counts over the included records. |
+| `sources.totals.forecasts` | Included records. |
+| `sources.totals.supplied` | Documents supplied: the number of included `supplied_sources[]` entries in `records.jsonl`. |
+| `sources.totals.cited` | Of those, the entries cited. |
+| `sources.totals.distinct_cited` | Distinct `content_sha256` among the cited. |
+| `sources.totals.unsupplied_citations` | Citations of an id neither supplied nor the background. |
+| `sources.totals.background_only_all` | Forecasts whose load-bearing facts all cite only the question background (AC2). |
+| `sources.totals.background_only_any` | Forecasts with at least one such fact. |
+| `sources.totals.evidence_gap_forecasts` | Forecasts with at least one recorded evidence-gap code. |
+| `sources.providers` | One row per provider bucket holding at least one included document, sorted. |
+| `sources.providers[].key` | The bucket's identity. |
+| `sources.providers[].key.provider` | The provider bucket. |
+| `sources.providers[].n` | Included forecasts supplied at least one document of the bucket. |
+| `sources.providers[].small_sample` | `n` below the threshold. |
+| `sources.providers[].supplied` | Documents of the bucket supplied; sums over the rows to `totals.supplied`. |
+| `sources.providers[].cited` | Of those, documents cited; sums over the rows to `totals.cited`. |
+| `sources.providers[].distinct_cited` | Distinct `content_sha256` among the cited; does not add across rows. |
+| `sources.providers[].citation_rate` | `cited / supplied`. |
+| `sources.providers[].with_cited` | Included forecasts citing at least one document of the bucket. |
+| `sources.providers[].with_cited.records` | How many. |
+| `sources.providers[].with_cited.scores` | Their score cells, built like `axes[].groups[].scores`. |
+| `sources.providers[].with_cited.scores[].metric` | The metric. |
+| `sources.providers[].with_cited.scores[].implementation_version` | Its implementation version. |
+| `sources.providers[].with_cited.scores[].provenance` | `local` or `platform`. |
+| `sources.providers[].with_cited.scores[].comparison_baseline` | `peer`, `baseline`, or null. |
+| `sources.providers[].with_cited.scores[].n` | Scores summarized. |
+| `sources.providers[].with_cited.scores[].sum` | Their `fsum`. |
+| `sources.providers[].with_cited.scores[].mean` | Their mean. |
+| `sources.providers[].with_cited.scores[].min` | Their minimum. |
+| `sources.providers[].with_cited.scores[].max` | Their maximum. |
+| `sources.providers[].with_cited.scores[].sample_sd` | Their sample standard deviation, or null below two. |
+| `sources.providers[].with_cited.scores[].small_sample` | `n` below the threshold. |
+| `sources.providers[].without_cited` | Included forecasts citing no document of the bucket. |
+| `sources.providers[].without_cited.records` | How many. |
+| `sources.providers[].without_cited.scores` | Their score cells, built like `axes[].groups[].scores`. |
+| `sources.providers[].without_cited.scores[].metric` | The metric. |
+| `sources.providers[].without_cited.scores[].implementation_version` | Its implementation version. |
+| `sources.providers[].without_cited.scores[].provenance` | `local` or `platform`. |
+| `sources.providers[].without_cited.scores[].comparison_baseline` | `peer`, `baseline`, or null. |
+| `sources.providers[].without_cited.scores[].n` | Scores summarized. |
+| `sources.providers[].without_cited.scores[].sum` | Their `fsum`. |
+| `sources.providers[].without_cited.scores[].mean` | Their mean. |
+| `sources.providers[].without_cited.scores[].min` | Their minimum. |
+| `sources.providers[].without_cited.scores[].max` | Their maximum. |
+| `sources.providers[].without_cited.scores[].sample_sd` | Their sample standard deviation, or null below two. |
+| `sources.providers[].without_cited.scores[].small_sample` | `n` below the threshold. |
+| `sources.publisher_classes` | One row per publisher class bucket holding at least one included document, sorted. |
+| `sources.publisher_classes[].key` | The bucket's identity. |
+| `sources.publisher_classes[].key.publisher_class` | The publisher class bucket. |
+| `sources.publisher_classes[].n` | Included forecasts supplied at least one document of the bucket. |
+| `sources.publisher_classes[].small_sample` | `n` below the threshold. |
+| `sources.publisher_classes[].supplied` | Documents of the bucket supplied; sums over the rows to `totals.supplied`. |
+| `sources.publisher_classes[].cited` | Of those, documents cited; sums over the rows to `totals.cited`. |
+| `sources.publisher_classes[].distinct_cited` | Distinct `content_sha256` among the cited; does not add across rows. |
+| `sources.publisher_classes[].citation_rate` | `cited / supplied`. |
+| `sources.publisher_classes[].with_cited` | Included forecasts citing at least one document of the bucket. |
+| `sources.publisher_classes[].with_cited.records` | How many. |
+| `sources.publisher_classes[].with_cited.scores` | Their score cells, built like `axes[].groups[].scores`. |
+| `sources.publisher_classes[].with_cited.scores[].metric` | The metric. |
+| `sources.publisher_classes[].with_cited.scores[].implementation_version` | Its implementation version. |
+| `sources.publisher_classes[].with_cited.scores[].provenance` | `local` or `platform`. |
+| `sources.publisher_classes[].with_cited.scores[].comparison_baseline` | `peer`, `baseline`, or null. |
+| `sources.publisher_classes[].with_cited.scores[].n` | Scores summarized. |
+| `sources.publisher_classes[].with_cited.scores[].sum` | Their `fsum`. |
+| `sources.publisher_classes[].with_cited.scores[].mean` | Their mean. |
+| `sources.publisher_classes[].with_cited.scores[].min` | Their minimum. |
+| `sources.publisher_classes[].with_cited.scores[].max` | Their maximum. |
+| `sources.publisher_classes[].with_cited.scores[].sample_sd` | Their sample standard deviation, or null below two. |
+| `sources.publisher_classes[].with_cited.scores[].small_sample` | `n` below the threshold. |
+| `sources.publisher_classes[].without_cited` | Included forecasts citing no document of the bucket. |
+| `sources.publisher_classes[].without_cited.records` | How many. |
+| `sources.publisher_classes[].without_cited.scores` | Their score cells, built like `axes[].groups[].scores`. |
+| `sources.publisher_classes[].without_cited.scores[].metric` | The metric. |
+| `sources.publisher_classes[].without_cited.scores[].implementation_version` | Its implementation version. |
+| `sources.publisher_classes[].without_cited.scores[].provenance` | `local` or `platform`. |
+| `sources.publisher_classes[].without_cited.scores[].comparison_baseline` | `peer`, `baseline`, or null. |
+| `sources.publisher_classes[].without_cited.scores[].n` | Scores summarized. |
+| `sources.publisher_classes[].without_cited.scores[].sum` | Their `fsum`. |
+| `sources.publisher_classes[].without_cited.scores[].mean` | Their mean. |
+| `sources.publisher_classes[].without_cited.scores[].min` | Their minimum. |
+| `sources.publisher_classes[].without_cited.scores[].max` | Their maximum. |
+| `sources.publisher_classes[].without_cited.scores[].sample_sd` | Their sample standard deviation, or null below two. |
+| `sources.publisher_classes[].without_cited.scores[].small_sample` | `n` below the threshold. |
 | `warnings` | Report-level warnings with a positive count, in `report.py:WarningCode` order. |
-| `warnings[].code` | `small_sample`, `overlapping_axes`, `unknown_model_cost`, `resolved_unscored` or `stale_score_rows`. |
-| `warnings[].count` | Cells, axes, records or rows affected. |
+| `warnings[].code` | `small_sample`, `overlapping_axes`, `unknown_model_cost`, `resolved_unscored`, `stale_score_rows` or `unattributed_sources`. |
+| `warnings[].count` | Cells, axes, records, rows or documents affected. |
 | `warnings[].message` | What to make of it; counts only, never a stored value. |
 
 ### `manifest.json`
@@ -995,7 +1117,7 @@ One row per control question in either arm, ordered by `control_record_id`.
 | `files[].rows` | Lines in `pairs.jsonl`; 1 for `paired.json`. |
 | `files[].sha256` | Digest of the file's bytes. |
 
-## Query tools (`QUERY_SCHEMA_VERSION` 1)
+## Query tools (`QUERY_SCHEMA_VERSION` 2)
 
 `whiskeyjack-bot mcp-serve --config PATH [--experiment-store PATH ...]` serves these tools to an
 MCP client over stdio (M5-809, D66). Each call opens the ledger with `connect_readonly` inside one

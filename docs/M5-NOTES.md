@@ -955,3 +955,299 @@ observation stays a backlog candidate. The reviewer's checks ran under the sandb
 because the checkout's 3.11 was unavailable there. The gates are this branch's own:
 `review-request.py` ran all four before each request and refuses to emit on a red gate. Approved
 is not the same as independently reproduced.
+
+## M5-807 — Source axis on the attribution report: what was supplied and what was cited
+
+Wave-27 plan, Phase 0 item 4; D43 (the report), D63 (source alpha), D65 (filing). The
+source-alpha study asks which sources earn their place. The ledger already knew, per forecast,
+what was supplied and what was cited, but the report showed none of it. This item adds that,
+**observationally**: a source class is present or absent for reasons correlated with the
+question, so the block states associations and leaves effects to the paired arms.
+
+### Delivered
+
+- `report.py`:
+  - `SourceFacts`/`SuppliedSource` and `read_source_facts`, one per record, beside
+    `RecordFacts`
+  - the pure `sources_block(rows, sources)` and `source_row`
+  - `derive_report(connection)`, the one path from a ledger to `records.jsonl` and the summary
+  - the `unattributed_sources` warning
+  - `REPORT_SCHEMA_VERSION` 1 → 2
+- `research/store.py`: `load_stored_documents`, the one lookup from a recorded `document_id` to
+  a stored document and its run's provider. It moved here from `query/tools.py`, which now
+  calls it.
+- `query/tools.py`: `attribution_summary` returns `derive_report(...).summary`.
+  `QUERY_SCHEMA_VERSION` 1 → 2, because that tool's output gains the block.
+- `docs/SCHEMA.md`:
+  - the sources rule in the report contract
+  - the new `records.jsonl` and `report.json` fields
+  - both Versions rows
+- Tests:
+  - `tests/source_rows.py`, the fixture
+  - `tests/unit/test_report_sources.py`
+  - `tests/property/test_report_sources_properties.py`
+  - existing tests updated for the required `sources` argument and the version bumps
+- No migration, no `AppConfig` field, no dependency, and no change to any `RecordFacts`
+  consumer.
+
+### What was established by execution before designing
+
+The live ledger was read only, with `mode=ro`, on 2026-11-30. The script was a throwaway that
+called the same readers. It measured 314 records, 310 of them included.
+
+| | asknews | exa | unstored | hash drift |
+|---|---|---|---|---|
+| supplied entries | 2,580 | 1,921 | 0 | 0 |
+| cited entries | 1,024 | 355 | — | — |
+| distinct cited `document_id` | 1,024 | 355 | | |
+| distinct cited `content_sha256` | 1,002 | 336 | | |
+
+- 235 records draw on both providers and 79 on one. 34 records hold a repeated content hash
+  among the documents they were supplied. There are 0 unsupplied citations.
+- Load-bearing facts: 29 records have **every** load-bearing fact background-only, and 108 have
+  **at least one** such fact. 120 cite the background anywhere. 0 have no load-bearing fact.
+- Evidence gap: 80 records, all `named_source_absent`.
+- Cost per record: `read_facts` 3.6 ms, re-reading the record 1.7 ms, and the stored documents
+  loaded per run 2.9 ms.
+
+The 2026-11-08 figures were 14.6 supplied and 4.5 distinct cited per forecast, with 54
+forecasts citing the background. Since then M1-357 merged and the ledger grew from 239 forecasts to 314. The
+new figures are 14.3 and 4.4 per forecast, and 120 forecasts cite the background.
+
+**The report after the change, on the same ledger** (read only, 2.9 s, 315 records by then):
+
+| | n | supplied | cited | distinct | rate | spot peer, cited (n, mean) | spot peer, not cited (n, mean) |
+|---|---|---|---|---|---|---|---|
+| asknews | 311 | 2,531 | 1,004 | 982 | 0.397 | 263, +1.35 | 25, −3.33 |
+| exa | 236 | 1,930 | 357 | 338 | 0.185 | 137, −0.43 | 151, +2.19 |
+| unlabelled | 311 | 4,461 | 1,361 | 1,320 | 0.305 | 281, +0.87 | 7, +4.17 |
+
+- `background_only_all` is 29, `background_only_any` 108 and `evidence_gap_forecasts` 81.
+- No document is unattributed, so the warning does not fire.
+- The included `supplied_sources[]` entries of `records.jsonl` sum to the block's total.
+- The exa contrast runs the other way from asknews. That is exactly the kind of number the
+  statement field exists to qualify. Exa is the fallback for named-source and evidence-poor
+  questions (M1-303, M1-349), so "exa cited" selects for harder questions. That is confounding,
+  not an effect.
+
+### Decision — source facts are a separate reader, not new `RecordFacts` fields, and why
+
+`RecordFacts` is read by:
+
+- `experiment/population.py`
+- `experiment/runner.py`
+- `experiment/paired_read.py`
+- the query tools in `query/tools.py`
+
+Widening it would cost each of them a record re-parse and a document load per record. That is
+about 4.6 ms on a 3.6 ms read, so whole-ledger tools more than double. `read_source_facts` is
+called only by `derive_report`, and `RecordFacts` is unchanged. The cost is a second
+`read_forecast_record` per record inside the report, which is 1.7 ms and verified, not trusted.
+
+### Decision — one derivation for the report and the MCP tool
+
+`derive_report(connection)` reads the facts and source facts, classifies them, and renders
+`records.jsonl` and the summary. `write_report` writes what it returns.
+`attribution_summary` returns its summary. `build_report` and `render_records` take `sources`
+as a **required** keyword, so a caller that forgets the block fails `mypy --strict`.
+`test_the_summary_is_the_report_written_by_report` still holds the tool equal to a written
+`report.json`. Mutation-checked: a tool that rebuilds the summary with empty sources fails it.
+
+`find_forecasts` keeps `record_row(row)`, which has no source fields. Its per-record source view
+is `forecast_sources`, and no test holds `find_forecasts` equal to `records.jsonl`.
+
+### Decision — every supplied document lands in exactly one provider bucket and one class bucket
+
+The provider bucket is the stored run's `RetrievalProvider`, or one of two reserved buckets:
+
+- **`unstored`**: `document_id` is null, or no stored row has that id.
+- **`hash_mismatch`**: the stored document's `content_sha256` is not the bytes the forecast
+  recorded.
+
+The provider belongs to the stored run, so attributing a provider to bytes the store cannot
+vouch for would be a misattribution. A drifted document is still **counted, not refused**.
+Refusing would make one bad link fatal to the whole report, while `forecast_sources` (M5-809)
+already reports the same drift per record. The `unattributed_sources` warning counts both
+buckets.
+
+A reserved-bucket document is always `unlabelled`, because there is no stored document to
+label. `test_the_reserved_buckets_cannot_collide_with_a_provider` pins the reserved names
+apart from `RetrievalProvider`.
+
+Live, both reserved buckets are empty (0 and 0). The fixture reaches both.
+
+### Decision — "distinct documents cited" is distinct `content_sha256`, and why
+
+- Every entry carries a `content_sha256`, including an unstored one, which has no
+  `document_id`.
+- A `document_id` names one retrieval of a document, not the document. Live, distinct cited
+  `document_id` equals the cited-entry count (1,024 = 1,024 for asknews), so counting it adds
+  nothing to `cited`.
+- Identical bytes are one document. Syndicated copies with different bytes stay distinct until
+  M1-321 defines a cluster (Deferred).
+
+Distinct counts do not add across rows or records, and `SCHEMA.md` says so. `supplied` and
+`cited` do add.
+
+### Decision — AC2 takes the stricter reading, and states the other one
+
+"Forecasts whose load-bearing facts cite only the question background" means **every**
+load-bearing fact is background-only, and there is at least one such fact
+(`forecast.attribution.is_background_only`, through the join's `background_only`). That count
+is `background_only_all`: 29 live.
+
+The looser reading, at least one background-only fact, is `background_only_any`: 108 live. It
+is a separately labelled field rather than left out. Per record, `records.jsonl` carries
+`load_bearing_background_only: all | some | none`, so both counts reconcile line by line.
+
+Both edges are tested:
+
+- One background-only fact plus one mixed fact (document and background) reads `some`.
+- A record with no load-bearing fact reads `none`, not a vacuous `all`.
+
+The "evidence gap" count is included forecasts with at least one code. The per-code split is
+already the `evidence_gap` axis.
+
+### Decision — the publisher-class seam, and what M1-369 changes
+
+`report._LABELLER` is a `PublisherClassLabeller = Callable[[ResearchDocument], str]`,
+following `experiment/transforms.py`'s precedent. It is `None` today, so every document is
+`unlabelled`, and `parameters.publisher_class_labeller` is `null`.
+
+`test_a_labeller_fills_the_class_rows_without_a_shape_change` monkeypatches a labeller in and
+checks three things:
+
+- Stored, hash-matched documents take its class.
+- Reserved-bucket documents stay `unlabelled`.
+- The report's key paths are identical before and after.
+
+So M1-369 changes values, not shape. Whether that warrants a `REPORT_SCHEMA_VERSION` bump for
+the new class vocabulary is M1-369's call. A labeller answer that is not a non-blank string is
+refused with a `ReportError`.
+
+### Decision — the sample unit is the forecast
+
+A row's `n` is the number of included forecasts supplied at least one document of the bucket.
+`small_sample` is `n < 30`. Documents cluster within forecasts (14 per forecast live), so a
+document count would overstate the sample by an order of magnitude.
+
+- The score cells are `_score_cells` over two sets: forecasts **with** at least one cited
+  document of the bucket, and the included forecasts **without** one. Local and platform
+  scores are never merged.
+- The two sets partition the included forecasts, so each scored subject's score lands on
+  exactly one side. This is tested.
+- `_warnings`' small-sample count now includes the block's rows and cells.
+
+### Decision — no text in any output file (AC4)
+
+A `records.jsonl` entry holds `source_id`, `content_sha256`, `provider`, `publisher_class` and
+`cited`, and nothing else.
+
+- `canonical_url` is **excluded**, because a URL slug routinely carries the headline. The
+  fixture's recorded URLs carry the canary, and a mutant that adds the URL is killed.
+- `publisher` is provider text.
+
+The fixture puts `TEXT_CANARY` in every title, snippet, summary, author, publisher, query and
+recorded URL. The test asserts the canary is absent from all three output files.
+
+### Decision — associations, not effects (AC5)
+
+`sources.statement` is a static sentence in `report.json` itself. It says that a bucket is
+supplied and cited for reasons correlated with the question, that a with/without difference
+describes the forecasts and not what the bucket did, and that effects come only from the paired
+replay arms (D63).
+
+### Deviation — the block is a function of the source facts, not of the records.jsonl lines
+
+The plan proposed computing the block from the parsed `records.jsonl` lines, so that
+reconciliation would be structural. That would have meant re-validating untrusted dicts inside
+the pure layer and rebuilding score cells from JSON. Instead `sources_block` takes the same
+validated dataclasses as the rest of the report, and two tests prove the reconciliation:
+
+- `test_the_block_rebuilt_from_records_jsonl_is_byte_identical` (property): parse
+  `records.jsonl`, rebuild every `SourceFacts`, and get the same block bytes.
+- `test_the_totals_reconcile_with_records_jsonl` (unit): recount every total from the file.
+
+### Deviation — the M5-809 Worktrees row was kept, not dropped
+
+The brief said to drop the M5-809 row only if `origin/master` was the only ref carrying it. It
+was not: `origin/feat/m5-809-ledger-mcp` still exists. So the row stays, and the merge is
+recorded in prose and in the dependency cell. `tracks.py` already ignores a merged branch's row
+(tracks-sweep-trap).
+
+### Rejected — and why not
+
+- **Per-publisher rows.** `publisher` is provider text, which is redistribution (D66), and at
+  this n the rows are too sparse to read (D63 rejects publisher-level estimates).
+- **Widening `RecordFacts`.** It would cost every non-report reader (see the first Decision).
+- **Refusing the report on hash drift.** One bad link would be fatal to everything else. It is
+  bucketed and warned instead.
+- **Distinct by `document_id`.** Live it adds nothing to `cited`, and it is null for unstored
+  documents.
+- **Restricting `without_cited` to forecasts *supplied* the bucket but not citing it.** AC1
+  says "with and without a cited document of that class". The complement of "with" over the
+  included forecasts is that reading. A supplied-but-uncited split can be derived from
+  `records.jsonl` if the study wants it.
+- **Score cells for the AC2 sets.** AC2 asks for counts. The wave-27 figure (16
+  background-only binaries average −11.4) is reproducible from `records.jsonl`, and putting it
+  in the report is the study's decision, not this item's.
+
+### Deferred (do not read the absence as an omission)
+
+- **Syndication clusters (M1-321).** Distinct means distinct bytes until a cluster rule exists.
+- **Publisher classes (M1-369) and the label sidecar (M1-615).** The seam exists, and every
+  document is `unlabelled` until they merge.
+- **A CLI line for the block.** `whiskeyjack-bot report` prints states and warnings, as before.
+  The block is in `report.json`.
+
+### Standing risk — not verifiable offline
+
+- **Confounding by question type and difficulty.** Exa is the fallback for named-source and
+  evidence-poor questions, so its with/without contrast selects on difficulty. This is why the
+  block says associations and the arms carry the claims.
+- **The class rows are one row today.** Every class figure is the population figure until
+  M1-369. A reader must not take `unlabelled` for a class.
+- **Labeller determinism.** A non-deterministic labeller would break the report's
+  byte-replayability. That is M1-369's property to prove.
+
+### Property tests
+
+`tests/property/test_report_sources_properties.py`, over generated records:
+
+- the partition of every included entry, per dimension, with exact `supplied`, `cited` and
+  `distinct_cited` per row and with/without splitting the included forecasts
+- byte-identical output under shuffling records and source facts
+- the block rebuilt from `records.jsonl` is byte-identical
+- every malformed shape is a `ReportError` and no message carries the canary (15 shapes, plus a
+  hypothesis pass that never raises anything else)
+
+A reach test requires at least 20 hits each of:
+
+- both reserved buckets plus two providers together
+- several classes
+- repeated bytes
+- score cells on both sides
+- an excluded record
+
+### Mutation testing
+
+Each mutant was planted with `__pycache__` cleared before and after (lesson 8). All 11 were
+killed:
+
+| Mutant | Killed by |
+|---|---|
+| count an `unstored` entry twice | partition (unit and property) |
+| drop the `unstored` bucket | partition (unit) |
+| attribute a drifted document to its provider | partition (unit) |
+| read "any background-only fact" as `all` | background-reading edges |
+| read "no load-bearing fact" as `all` | background-reading edges |
+| put a URL in a `records.jsonl` entry | the canary sweep |
+| build the tool's summary outside `derive_report` | `test_the_summary_is_the_report_written_by_report` |
+| `without_cited` = every included forecast | with/without split (unit and property) |
+| distinct by entry instead of by bytes | hand counts (unit) and partition (property) |
+| count excluded records' entries | partition (unit and property) |
+| drop the source-facts coverage check | malformed `extra_record` (property) |
+
+The distinct-by-entry mutant first survived the property file except through the reach
+measurement. The partition property now asserts `distinct_cited` exactly, and kills it on its
+own.
