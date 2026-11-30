@@ -682,3 +682,18 @@ by execution against `5676ef4` before any fix:
   applies `excluded_row`'s validation, and a property drives an unknown reason through both
   entry points.
 - **Non-blocking:** numeric scoring provenance, the standing risk above.
+
+**Round 2 (`1499f69`): CHANGES REQUESTED. B1 and B3 closed; B2 partly open; one new finding.**
+Both reproduced against `1499f69` before the fix:
+
+- **B4 (new): the round-1 score cache could hand one arm the other's score.** The B1 fix cached
+  scores by `sample_id`, which is unique only within one store; `experiment report --store-b`
+  reads two. Reproduced: two stores, one sample each under the id `shared-id`, A at 0.25 and B
+  at 0.75 on a question resolving yes. B overwrote A, both rows read 0.75, and the difference
+  was 0 instead of +109.86. The cache is now keyed by `(side, sample_id)`. **This was a
+  regression introduced by a remediation**: a key that is unique in the scope where it was
+  minted is not unique in a scope that joins two. The test pins the exact difference.
+- **B2 (second half): a missing migrations subpackage.** `importlib.resources.files()` raises
+  `ModuleNotFoundError` for an installation without `whiskeyjack_bot/migrations`, and it
+  escaped the round-1 fix, which caught only `OSError`. `_load_migrations` now catches
+  `ImportError` too; the CLI test asserts exit 4 and the refusal.

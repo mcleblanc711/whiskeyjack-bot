@@ -342,16 +342,21 @@ def _side_reasons(
 def _scored_samples(
     by_index: Mapping[int, ArmSample],
     count: int,
-    scores: Mapping[str, tuple[float, float | None, float | None]],
+    scores: Mapping[tuple[Side, str], tuple[float, float | None, float | None]],
+    side: Side,
     what: str,
 ) -> tuple[SampleScore, ...]:
-    """One arm's complete sample set on a question, from the scores computed beforehand."""
+    """One arm's complete sample set on a question, from the scores computed beforehand.
+
+    The scores are keyed by side as well as ``sample_id``: a sample id is unique within one
+    store, and the two arms may be read from two stores (review round 2, B4).
+    """
     scored = []
     for index in range(count):
         sample = by_index[index]
         if sample.record is None or sample.forecast_sha256 is None:
             raise ExperimentError(f"{what} has a forecast sample without its record")
-        log_score, brier, probability = scores[sample.sample_id]
+        log_score, brier, probability = scores[(side, sample.sample_id)]
         scored.append(
             SampleScore(
                 sample_index=index,
@@ -427,16 +432,22 @@ def read_replay(
     # question is missing (review round 1, B1). A question outside the population has no
     # resolution to score against, and is excluded on that ground alone.
     resolutions: dict[str, StoredResolution] = {}
-    scores: dict[str, tuple[float, float | None, float | None]] = {}
+    scores: dict[tuple[Side, str], tuple[float, float | None, float | None]] = {}
+    sides: tuple[tuple[Side, dict[str, dict[int, ArmSample]]], ...] = (
+        ("a", indexed_a),
+        ("b", indexed_b),
+    )
     for record_id in sorted((set(stored_a.selection) | set(stored_b.selection)) & eligible):
         resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
         if resolution is None:
             raise ExperimentError("a population record has no resolution; the ledger moved")
         resolutions[record_id] = resolution
-        for indexed in (indexed_a, indexed_b):
+        for side, indexed in sides:
             for sample in indexed.get(record_id, {}).values():
                 if sample.record is not None:
-                    scores[sample.sample_id] = score_record(sample.record, resolution, calibration)
+                    scores[(side, sample.sample_id)] = score_record(
+                        sample.record, resolution, calibration
+                    )
     pairs: list[QuestionPair] = []
     excluded: list[ExcludedQuestion] = []
     for record_id in sorted(set(stored_a.selection) | set(stored_b.selection)):
@@ -468,8 +479,12 @@ def read_replay(
                 post_id=record.post_id,
                 question_type=record.question_type,
                 outcome_yes=_outcome_yes(record, resolution),
-                a=_scored_samples(indexed_a[record_id], stored_a.spec.samples, scores, "arm A"),
-                b=_scored_samples(indexed_b[record_id], stored_b.spec.samples, scores, "arm B"),
+                a=_scored_samples(
+                    indexed_a[record_id], stored_a.spec.samples, scores, "a", "arm A"
+                ),
+                b=_scored_samples(
+                    indexed_b[record_id], stored_b.spec.samples, scores, "b", "arm B"
+                ),
             )
         )
     return PairedInputs(

@@ -1109,3 +1109,66 @@ def test_an_unreadable_packaged_migration_is_refused_not_a_traceback(
     )
     assert code == 4
     assert "refused: cannot read packaged ledger migration 001_" in capsys.readouterr().out
+
+
+# --- review round 2 (1499f69): each reproduced before the fix ----------------------------------
+
+
+def test_two_stores_sharing_a_sample_id_keep_each_arms_own_score(world: World) -> None:
+    """B4: a sample id is unique only within one store. With A at 0.25 and B at 0.75 under one
+    id in two stores, B's score overwrote A's in the cache: both read 0.75 and the difference
+    was 0. It must be 100 (ln 0.75 - ln 0.25) on a question resolving yes."""
+    one = ["rec-01-binary"]
+    a = make_arm(world, "control", 1, {}, selection=one)
+    b = make_arm(world, "treatment", 1, {}, selection=one, store=world.store("b"))
+    control = world.control("rec-01-binary")
+    live = connect_readonly(world.ledger)
+    try:
+        for arm, store, probability in ((a, world.store(), 0.25), (b, world.store("b"), 0.75)):
+            record = _record(
+                control.question,
+                "binary",
+                probability,
+                record_id=f"arm-{probability}",
+                tournament=control.tournament_id,
+            )
+            conn = open_store(store)
+            try:
+                sample = _sample(arm, _run_id(store, arm), control, 0, record)
+                append_arm_sample(conn, live, replace(sample, sample_id="shared-id"))
+            finally:
+                conn.close()
+    finally:
+        live.close()
+    _, pairs, _, _ = report(world, a, b, store_b=world.store("b"))
+    (row,) = pairs
+    assert [s["probability_yes"] for s in row["a"] + row["b"]] == [0.25, 0.75]
+    assert row["difference_points"] == pytest.approx(100 * (math.log(0.75) - math.log(0.25)))
+
+
+def test_an_installation_missing_its_migrations_is_refused_not_a_traceback(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """B2, second half: ``files()`` raises ModuleNotFoundError when the migrations subpackage is
+    absent from an installation. The patch simulates that incomplete install."""
+    from whiskeyjack_bot import ledger
+
+    def absent(_package: str) -> Any:
+        raise ModuleNotFoundError("simulated")
+
+    monkeypatch.setattr(ledger, "files", absent)
+    monkeypatch.setattr(cli, "_load_verified_config", lambda _path: world.config)
+    code = cli.main(
+        [
+            "experiment",
+            "report-shadow",
+            "--ledger",
+            str(world.ledger),
+            "--config",
+            str(world.root / "unused.yaml"),
+            "--output",
+            str(world.root / "shadow-cli"),
+        ]
+    )
+    assert code == 4
+    assert "refused: cannot list the packaged ledger migrations" in capsys.readouterr().out

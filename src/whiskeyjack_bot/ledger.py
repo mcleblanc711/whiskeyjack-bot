@@ -383,7 +383,9 @@ def _load_migrations() -> list[tuple[int, str, str]]:
     # (M5-805 review round 1, B2). The packaged file name is not content; it is named.
     try:
         entries = list(files(_MIGRATIONS_PACKAGE).iterdir())
-    except OSError:
+    except (ImportError, OSError):
+        # ImportError covers an installation missing the migrations subpackage, which
+        # `files()` reports as ModuleNotFoundError (M5-805 review round 2).
         raise LedgerError("cannot list the packaged ledger migrations") from None
     for entry in entries:
         match = _MIGRATION_NAME_RE.match(entry.name)
