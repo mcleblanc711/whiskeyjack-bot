@@ -1301,3 +1301,13 @@ execution on the pinned commit before any fix.
   a property of the whole report, not of this block. The current property rebuilds every
   `SourceFacts` from the file. The reconciliation unit test recounts every total from the file.
 
+**Round 2, on `3bc59b4`: APPROVE, no blocking findings.** The reviewer re-reproduced both
+round-1 failures on `ef8a691` and confirmed them closed on `3bc59b4`:
+
+- Mixed-case and lowercase copies of a digest match the stored document, render lowercase, and
+  count as one distinct document, and the query tool agrees.
+- All 33 malformed shapes are `ReportError` with no canary.
+
+The one observation repeats round 1's non-blocking replay-from-`records.jsonl` candidate, which
+stays Deferred (above).
+
