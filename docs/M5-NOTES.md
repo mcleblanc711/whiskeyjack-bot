@@ -936,3 +936,14 @@ execution on `4863dad` before any fix was written.
 **Non-blocking, carried as a backlog candidate:** reuse one snapshot when both arms name the same
 experiment store by different paths. The same behaviour exists in M5-805's base command; not
 changed here.
+
+**Round 2 (`e1a8d45`): CHANGES REQUESTED.** B1, B3 and B4 closed. One finding stayed open.
+
+- **B2 (narrowed): a failed diagnostic write fell back to the raw record.** Reproduced on
+  `e1a8d45`, with stderr failing its first write as a full disk does. `logging.Handler.handleError`
+  printed the record's original `Message`/`Arguments`, canary included, around the withheld line.
+  **Fix:** `mcp_server._WithheldHandler`, whose `handleError` drops the record. The line it would
+  have written is a constant, so nothing is lost. **Test:**
+  `test_a_failed_diagnostic_write_does_not_fall_back_to_the_raw_record`, for both SDK shapes (a
+  lazy `%s` argument on a named logger, and a pre-formatted f-string on the root logger). Mutant
+  (plain `StreamHandler`): killed on the canary assertion in both cases.

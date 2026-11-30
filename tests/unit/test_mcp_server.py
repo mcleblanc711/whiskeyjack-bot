@@ -11,7 +11,10 @@ would corrupt it in a way no in-process test can see.
 from __future__ import annotations
 
 import copy
+import errno
+import io
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -32,7 +35,12 @@ from query_rows import SOURCE_RECORD, build_query_ledger
 from tests.unit import test_paired_report as _paired
 from tests.unit.test_ledger_query import CONFIGURED_SWEEP, SWEEP
 from whiskeyjack_bot import cli
-from whiskeyjack_bot.mcp_server import UNEXPECTED_FAILURE, WITHHELD_DIAGNOSTIC, build_server
+from whiskeyjack_bot.mcp_server import (
+    UNEXPECTED_FAILURE,
+    WITHHELD_DIAGNOSTIC,
+    build_server,
+    withhold_diagnostics,
+)
 from whiskeyjack_bot.query.tools import LedgerQuery
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -146,6 +154,57 @@ def test_an_unexpected_failure_is_answered_by_a_constant(
     result = _session_run(LedgerQuery(mcp_template), body)
     assert result.isError is True
     assert result.content[0].text == UNEXPECTED_FAILURE
+
+
+class _FirstWriteFails(io.StringIO):
+    """A stderr whose first write fails as a full disk does, and whose later writes succeed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    def write(self, text: str) -> int:
+        if not self.failed:
+            self.failed = True
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return super().write(text)
+
+
+@pytest.mark.parametrize(
+    ("logger_name", "message", "args"),
+    [
+        (
+            "mcp.server.lowlevel.server",
+            "Tool '%s' not listed, no validation will be performed",
+            True,
+        ),
+        ("root", f"Failed to validate request: input_value='{CANARY}'", False),
+    ],
+)
+def test_a_failed_diagnostic_write_does_not_fall_back_to_the_raw_record(
+    monkeypatch: pytest.MonkeyPatch, logger_name: str, message: str, args: bool
+) -> None:
+    """Round 2, B2: ``Handler.handleError`` prints the record's message and arguments.
+
+    Simulates a reachable condition -- stderr failing once, as on a full disk -- around the
+    two shapes the SDK logs: a lazy ``%s`` argument and a pre-formatted f-string.
+    """
+    stream = _FirstWriteFails()
+    monkeypatch.setattr(sys, "stderr", stream)
+    root = logging.getLogger()
+    saved = root.handlers[:], root.level
+    try:
+        withhold_diagnostics()
+        logger = root if logger_name == "root" else logging.getLogger(logger_name)
+        logger.warning(message, *((CANARY,) if args else ()))
+        logger.warning("a second, healthy write")
+    finally:
+        root.handlers[:], level = saved
+        root.setLevel(level)
+        logging.captureWarnings(False)
+    assert stream.failed, "vacuity guard: the first write did fail"
+    assert CANARY not in stream.getvalue()
+    assert WITHHELD_DIAGNOSTIC in stream.getvalue(), "the healthy write still went through"
 
 
 # --- the command, as a separate process ----------------------------------------------------

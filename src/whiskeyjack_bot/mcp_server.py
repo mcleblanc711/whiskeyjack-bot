@@ -123,13 +123,26 @@ class _WithheldFormatter(logging.Formatter):
         return f"{record.levelname} {record.name}: {WITHHELD_DIAGNOSTIC}"
 
 
+class _WithheldHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """A stderr handler whose failure path renders nothing.
+
+    ``logging.Handler.handleError`` reports a failed emit by printing the record's original
+    message and arguments to stderr -- the values the formatter exists to withhold. A failed
+    write (a full disk, a closed pipe) is an ordinary local condition, so the record is dropped
+    instead (round 2, B2). Nothing else is lost: the line it would have written is a constant.
+    """
+
+    def handleError(self, record: logging.LogRecord) -> None:  # noqa: N802 - logging's name
+        return
+
+
 def withhold_diagnostics() -> None:
     """Route every log record and warning of this process to stderr as a constant line.
 
     Process-wide, so it is called only by :func:`serve_stdio`, in the server process: the one
     place where everything logged is reachable from a client's request.
     """
-    handler = logging.StreamHandler(sys.stderr)
+    handler = _WithheldHandler(sys.stderr)
     handler.setFormatter(_WithheldFormatter())
     root = logging.getLogger()
     root.handlers[:] = [handler]
