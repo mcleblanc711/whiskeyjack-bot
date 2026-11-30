@@ -27,6 +27,12 @@ dependencies = [
     # imports it, and an undeclared transitive import breaks whenever the
     # intermediate drops it. Not a new install -- see docs/M1-301-NOTES.md.
     "idna>=3.4,<4",
+    # MCP SDK for the read-only ledger query server (M5-809, D66). Already present
+    # transitively -- forecasting-tools pins openai-agents, which requires
+    # mcp>=1.19.0,<2 -- so declaring it installs nothing new; declared because
+    # mcp_server imports it directly. The bounds must stay inside openai-agents'
+    # range or `uv sync --locked` conflicts; the floor is the resolved version.
+    "mcp>=1.28,<2",
     "pydantic>=2,<3",
     # Public Suffix List, for research.exa's include_domains check: a bundled, offline
     # snapshot (no network fetch at import/read time -- tests run with sockets blocked)
