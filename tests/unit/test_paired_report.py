@@ -1041,3 +1041,71 @@ def test_a_selected_control_the_ledger_lacks_is_refused_even_when_never_sampled(
     b = make_arm(world, "treatment", 1, {rid: [1] for rid in ELIGIBLE}, selection=selection)
     with pytest.raises(ExperimentError, match="written against this ledger"):
         report(world, a, b)
+
+
+# --- review round 1 (accepted, 5676ef4): each reproduced before the fix -----------------------
+
+
+def test_a_missing_index_cannot_hide_an_unscorable_forecast(world: World) -> None:
+    """B1: index 0 never priced the resolved option, index 1 never bought. Before the fix the
+    report succeeded with ``sample_missing``; with index 1 present it refused."""
+    a = make_arm(world, "control", 1, {rid: [0] for rid in ELIGIBLE})
+    b = make_arm(
+        world,
+        "treatment",
+        2,
+        {rid: [1, 1] for rid in ELIGIBLE if rid != "rec-05-mc"},
+        selection=ELIGIBLE,
+    )
+    control = world.control("rec-05-mc")
+    unpriced = _record(
+        control.question,
+        "multiple_choice",
+        (("Option Alpha", 0.5), ("Other", 0.5)),
+        record_id="arm-unpriced",
+        tournament=control.tournament_id,
+    )
+    store = open_store(world.store())
+    live = connect_readonly(world.ledger)
+    try:
+        append_arm_sample(store, live, _sample(b, _run_id(world.store(), b), control, 0, unpriced))
+    finally:
+        store.close()
+        live.close()
+    with pytest.raises(ExperimentError, match="paired forecast cannot be scored"):
+        report(world, a, b)
+
+
+def test_an_unreadable_packaged_migration_is_refused_not_a_traceback(
+    world: World,
+    two_arms: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    """B2: a permission failure on one packaged migration escaped the shared loader raw. The
+    patch simulates that ordinary local failure; the CLI now prints a refusal and exits 4."""
+    real = Path.read_bytes
+
+    def denied(self: Path) -> bytes:
+        if self.name.startswith("001_"):
+            raise PermissionError(13, "simulated")
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    with pytest.raises(ExperimentError, match="cannot read packaged ledger migration 001_"):
+        report(world, *two_arms)
+    monkeypatch.setattr(cli, "_load_verified_config", lambda _path: world.config)
+    code = cli.main(
+        [
+            "experiment",
+            "report-shadow",
+            "--ledger",
+            str(world.ledger),
+            "--config",
+            str(world.root / "unused.yaml"),
+            "--output",
+            str(world.root / "shadow-cli"),
+        ]
+    )
+    assert code == 4
+    assert "refused: cannot read packaged ledger migration 001_" in capsys.readouterr().out

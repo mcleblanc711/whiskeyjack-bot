@@ -536,6 +536,10 @@ def _warnings(a: ArmSummary, b: ArmSummary) -> list[dict[str, str]]:
 
 def exclusion_counts(excluded: Sequence[ExcludedQuestion]) -> list[dict[str, Any]]:
     """One ``{side, reason, questions}`` row per (side, reason) that occurs, in a fixed order."""
+    for question in excluded:
+        # The same validation `excluded_row` applies (review round 1, B3): an unknown reason
+        # indexed `order` below and escaped as a KeyError naming it.
+        excluded_row(question)
     counts: dict[tuple[str, str], int] = {}
     for question in excluded:
         for side, reason in sorted(set(question.reasons)):

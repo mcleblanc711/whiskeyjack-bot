@@ -663,3 +663,22 @@ each was **reproduced by execution against `5efef12` before any fix**:
   property gained unhashable shapes, and a new property draws arbitrary seed text.
 - **Non-blocking:** the point-interval policy and the signed-zero wording are stated above;
   numeric scoring provenance is already the standing risk on the CDF rebuild.
+
+**Round 1, accepted (`5676ef4`): CHANGES REQUESTED, three blocking findings.** Each reproduced
+by execution against `5676ef4` before any fix:
+
+- **B1: a missing index could hide an unscorable forecast.** Reproduced: a multiple-choice
+  sample that never priced the resolved option, beside a missing index, was reported
+  `sample_missing`; the public writer accepts such a record. Every stored forecast on an
+  eligible question is now scored **before** completeness is decided, on both paths (the shadow
+  path's duplicate exclusion had the same shape). A question outside the population has no
+  resolution to score against and is excluded on that ground alone. The shadow variant has no
+  test of its own: a binary shadow, the only kind the harness writes, is always scorable.
+- **B2: an unreadable packaged migration escaped as a traceback.** Reproduced: a
+  `PermissionError` from `ledger._load_migrations` reached both new commands raw. Pre-existing
+  in `ledger.py`, but both commands depend on it; fixed at the source, so every ledger reader
+  gains it. The packaged file name is named in the message (not content).
+- **B3: `exclusion_counts` raised a `KeyError` naming an unknown reason.** Reproduced; it now
+  applies `excluded_row`'s validation, and a property drives an unknown reason through both
+  entry points.
+- **Non-blocking:** numeric scoring provenance, the standing risk above.

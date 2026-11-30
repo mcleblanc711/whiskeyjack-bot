@@ -378,7 +378,14 @@ def _reject_newer_database(applied: dict[int, str], migrations: list[tuple[int, 
 def _load_migrations() -> list[tuple[int, str, str]]:
     migrations: list[tuple[int, str, str]] = []
     seen: set[int] = set()
-    for entry in files(_MIGRATIONS_PACKAGE).iterdir():
+    # An unreadable packaged migration is an ordinary local I/O failure (a permission change,
+    # a broken install), and must arrive as this module's error rather than a raw traceback
+    # (M5-805 review round 1, B2). The packaged file name is not content; it is named.
+    try:
+        entries = list(files(_MIGRATIONS_PACKAGE).iterdir())
+    except OSError:
+        raise LedgerError("cannot list the packaged ledger migrations") from None
+    for entry in entries:
         match = _MIGRATION_NAME_RE.match(entry.name)
         if match is None:
             continue
@@ -386,8 +393,12 @@ def _load_migrations() -> list[tuple[int, str, str]]:
         if version in seen:
             raise LedgerError(f"duplicate ledger migration number {version}")
         seen.add(version)
-        data = entry.read_bytes()
-        migrations.append((version, data.decode("utf-8"), hashlib.sha256(data).hexdigest()))
+        try:
+            data = entry.read_bytes()
+            text = data.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise LedgerError(f"cannot read packaged ledger migration {entry.name}") from None
+        migrations.append((version, text, hashlib.sha256(data).hexdigest()))
     migrations.sort(key=lambda item: item[0])
     return migrations
 

@@ -42,6 +42,7 @@ from whiskeyjack_bot.experiment.paired import (
     build_paired_report,
     comparison_table,
     difference,
+    exclusion_counts,
     excluded_row,
     pair_row,
     sign_test,
@@ -386,3 +387,17 @@ def test_a_non_ascii_seed_is_accepted_and_a_surrogate_is_refused() -> None:
     assert comparison_table([pair], table="all", seed="réplique", resamples=RESAMPLES)
     with pytest.raises(ExperimentError, match="encodable text"):
         comparison_table([pair], table="all", seed="\ud800", resamples=RESAMPLES)
+
+
+@given(st.text(min_size=1), st.sampled_from(["a", "b", "both", "c", ""]))
+def test_an_unknown_exclusion_is_refused_by_every_entry_point(reason: str, side: str) -> None:
+    """B3 (review round 1): ``exclusion_counts`` indexed an unknown reason and raised a KeyError
+    that named it. Both public entry points now refuse it as the module's error, value withheld."""
+    from whiskeyjack_bot.experiment.paired import EXCLUSIONS
+
+    question = ExcludedQuestion("rec", "binary", ((side, CANARY + reason),))  # type: ignore[arg-type]
+    for entry in (exclusion_counts, lambda q: excluded_row(q[0])):
+        with pytest.raises(ExperimentError) as raised:
+            entry([question])
+        assert CANARY not in str(raised.value)
+    assert CANARY + reason not in EXCLUSIONS

@@ -342,19 +342,16 @@ def _side_reasons(
 def _scored_samples(
     by_index: Mapping[int, ArmSample],
     count: int,
-    control: ForecastRecord,
-    resolution: StoredResolution,
-    calibration: NumericCalibrationConfig,
+    scores: Mapping[str, tuple[float, float | None, float | None]],
     what: str,
 ) -> tuple[SampleScore, ...]:
+    """One arm's complete sample set on a question, from the scores computed beforehand."""
     scored = []
     for index in range(count):
         sample = by_index[index]
-        record = sample.record
-        if record is None or sample.forecast_sha256 is None:
+        if sample.record is None or sample.forecast_sha256 is None:
             raise ExperimentError(f"{what} has a forecast sample without its record")
-        _require_same_question(record, control, f"a sample of {what}")
-        log_score, brier, probability = score_record(record, resolution, calibration)
+        log_score, brier, probability = scores[sample.sample_id]
         scored.append(
             SampleScore(
                 sample_index=index,
@@ -425,6 +422,21 @@ def read_replay(
                 _require_same_question(sample.record, stored_control, f"a sample of {name}")
 
     calibration = config.numeric_calibration
+    # Score every stored forecast on every eligible question, also before any exclusion is
+    # decided: a sample that cannot be scored refuses the report even when another index of its
+    # question is missing (review round 1, B1). A question outside the population has no
+    # resolution to score against, and is excluded on that ground alone.
+    resolutions: dict[str, StoredResolution] = {}
+    scores: dict[str, tuple[float, float | None, float | None]] = {}
+    for record_id in sorted((set(stored_a.selection) | set(stored_b.selection)) & eligible):
+        resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
+        if resolution is None:
+            raise ExperimentError("a population record has no resolution; the ledger moved")
+        resolutions[record_id] = resolution
+        for indexed in (indexed_a, indexed_b):
+            for sample in indexed.get(record_id, {}).values():
+                if sample.record is not None:
+                    scores[sample.sample_id] = score_record(sample.record, resolution, calibration)
     pairs: list[QuestionPair] = []
     excluded: list[ExcludedQuestion] = []
     for record_id in sorted(set(stored_a.selection) | set(stored_b.selection)):
@@ -446,9 +458,7 @@ def read_replay(
             excluded.append(ExcludedQuestion(record_id, question_type, tuple(reasons)))
             continue
         record = control(record_id)
-        resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
-        if resolution is None:
-            raise ExperimentError("a population record has no resolution; the ledger moved")
+        resolution = resolutions[record_id]
         pairs.append(
             QuestionPair(
                 control_record_id=record_id,
@@ -458,22 +468,8 @@ def read_replay(
                 post_id=record.post_id,
                 question_type=record.question_type,
                 outcome_yes=_outcome_yes(record, resolution),
-                a=_scored_samples(
-                    indexed_a[record_id],
-                    stored_a.spec.samples,
-                    record,
-                    resolution,
-                    calibration,
-                    "arm A",
-                ),
-                b=_scored_samples(
-                    indexed_b[record_id],
-                    stored_b.spec.samples,
-                    record,
-                    resolution,
-                    calibration,
-                    "arm B",
-                ),
+                a=_scored_samples(indexed_a[record_id], stored_a.spec.samples, scores, "arm A"),
+                b=_scored_samples(indexed_b[record_id], stored_b.spec.samples, scores, "arm B"),
             )
         )
     return PairedInputs(
@@ -605,6 +601,17 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
         control_costs[record_id] = _microusd(facts.model_cost_usd)
         prompts_a.add(record.model_settings.prompt_sha256)
         models_a.add(record.model_settings.name)
+        # As on the replay path: on an eligible question, every stored forecast is scored before
+        # any exclusion is decided, so a duplicate cannot hide an unscorable shadow (round 1, B1).
+        resolution = None
+        scored: dict[str, tuple[float, float | None, float | None]] = {}
+        if record_id in eligible:
+            resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
+            if resolution is None:
+                raise ExperimentError("a population record has no resolution; the ledger moved")
+            scored[record_id] = score_record(record, resolution, calibration)
+            for row in rows:
+                scored[row.shadow_forecast_id] = score_record(row.record, resolution, calibration)
         reasons: list[tuple[ExclusionSide, Exclusion]] = []
         if record_id not in eligible:
             reasons.append(("both", "not_in_population"))
@@ -619,9 +626,8 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
             excluded.append(ExcludedQuestion(record_id, record.question_type, tuple(reasons)))
             continue
         (shadow,) = rows
-        resolution = _wrap(lambda: latest_resolution(live, record_id), "a control's resolution")
         if resolution is None:
-            raise ExperimentError("a population record has no resolution; the ledger moved")
+            raise ExperimentError("a paired shadow question has no resolution")
         lens = _wrap(
             lambda: summarize_checkpoint(live, shadow.local_lens_checkpoint_id),
             "the shadow's lens checkpoint",
@@ -629,16 +635,11 @@ def read_shadow(live: sqlite3.Connection, *, config: AppConfig) -> PairedInputs:
         if lens.question_id != record.question_id:
             raise ExperimentError("a shadow's lens checkpoint is about another question")
         lenses.append(lens)
-        a = _single(
-            record_id,
-            record,
-            score_record(record, resolution, calibration),
-            control_costs[record_id],
-        )
+        a = _single(record_id, record, scored[record_id], control_costs[record_id])
         b = _single(
             shadow.shadow_forecast_id,
             shadow.record,
-            score_record(shadow.record, resolution, calibration),
+            scored[shadow.shadow_forecast_id],
             shadow_costs[shadow.shadow_forecast_id],
         )
         pairs.append(
