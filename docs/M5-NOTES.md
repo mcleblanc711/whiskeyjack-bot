@@ -947,3 +947,11 @@ changed here.
   `test_a_failed_diagnostic_write_does_not_fall_back_to_the_raw_record`, for both SDK shapes (a
   lazy `%s` argument on a named logger, and a pre-formatted f-string on the root logger). Mutant
   (plain `StreamHandler`): killed on the canary assertion in both cases.
+
+**Round 3 (`71d9839`): APPROVE.** All four findings closed. The reviewer re-ran the round-2
+handler and the fixed one with stderr failing its first write: the old one leaked both shapes and
+the new one withheld both. No blocking finding met the stopping rule. The aliased-store snapshot
+observation stays a backlog candidate. The reviewer's checks ran under the sandbox's Python 3.14,
+because the checkout's 3.11 was unavailable there. The gates are this branch's own:
+`review-request.py` ran all four before each request and refuses to emit on a red gate. Approved
+is not the same as independently reproduced.
