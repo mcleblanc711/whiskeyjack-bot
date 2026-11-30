@@ -318,6 +318,20 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--config", default="config.yaml", type=Path)
     show.add_argument("--record-id", required=True, help="the forecast record to show")
 
+    mcp_serve = subparsers.add_parser(
+        "mcp-serve",
+        help="serve read-only, hash-cited ledger queries to an MCP client over stdio; "
+        "reads the ledger only, opens no network listener",
+    )
+    mcp_serve.add_argument("--config", default="config.yaml", type=Path)
+    mcp_serve.add_argument(
+        "--experiment-store",
+        action="append",
+        default=[],
+        type=Path,
+        help="an experiment store compare_arms may read (repeatable; addressed by 0-based index)",
+    )
+
     tournament = subparsers.add_parser("tournament", help="activated tournament operation")
     commands = tournament.add_subparsers(dest="tournament_command", required=True)
     for name in ("run-once", "enable", "disable", "status", "reconcile-restored", "correct-costs"):
@@ -2161,6 +2175,59 @@ def _print_show(view: RecordShow) -> None:
         print(f"  - {entry.occurred_at_utc}  [{entry.kind}]  {_history_entry_detail(entry)}")
 
 
+def _run_mcp_serve(args: argparse.Namespace) -> int:
+    """Serve the read-only ledger query tools over stdio (M5-809, D66).
+
+    Standard output is the MCP protocol channel from the moment the server starts, so every
+    diagnostic here goes to standard error, and nothing is printed on success. Like
+    :func:`_run_show`, this skips :func:`logging_setup.configure_logging`: that call writes the
+    log file, and this command writes nothing. The ledger is opened read-only once before the
+    server starts, so a mistyped ``--config`` is refused here rather than at the first tool
+    call; every call then opens its own read-only snapshot.
+    """
+    from whiskeyjack_bot.config import ConfigError
+    from whiskeyjack_bot.env_verify import EXIT_CONFIG_INVALID, EXIT_ENV_MISSING, EXIT_OK
+    from whiskeyjack_bot.ledger import LedgerError, connect_readonly
+    from whiskeyjack_bot.research.allowlist import AllowlistError
+
+    try:
+        config = _load_verified_config(args.config)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return EXIT_CONFIG_INVALID
+    except AllowlistError as exc:
+        print(exc, file=sys.stderr)
+        return EXIT_ENV_MISSING if exc.is_filesystem_error else EXIT_CONFIG_INVALID
+
+    path = config.storage.sqlite_path
+    try:
+        exists = path.is_file()
+    except OSError:
+        exists = False
+    if not exists:
+        print(f"refused: no ledger database at {path}", file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        connect_readonly(path).close()
+    except LedgerError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    for store in args.experiment_store:
+        try:
+            is_store = store.is_file()
+        except OSError:
+            is_store = False
+        if not is_store:
+            print(f"refused: no experiment store at {store}", file=sys.stderr)
+            return EXIT_REFUSED
+
+    from whiskeyjack_bot.mcp_server import serve_stdio
+    from whiskeyjack_bot.query.tools import LedgerQuery
+
+    serve_stdio(LedgerQuery(path, config=config, experiment_stores=args.experiment_store))
+    return EXIT_OK
+
+
 def _run_show(args: argparse.Namespace) -> int:
     """Render one forecast record's ledger state, read-only (M1-611).
 
@@ -2503,6 +2570,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_replay(args)
     if args.command == "show":
         return _run_show(args)
+    if args.command == "mcp-serve":
+        return _run_mcp_serve(args)
     if args.command == "export":
         return _run_export(args)
     if args.command == "report":
