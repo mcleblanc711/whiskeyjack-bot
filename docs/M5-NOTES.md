@@ -697,3 +697,11 @@ Both reproduced against `1499f69` before the fix:
   `ModuleNotFoundError` for an installation without `whiskeyjack_bot/migrations`, and it
   escaped the round-1 fix, which caught only `OSError`. `_load_migrations` now catches
   `ImportError` too; the CLI test asserts exit 4 and the refusal.
+
+**Round 3 (`11fba04`): APPROVE, no blocking findings.** B1 to B4 closed. The one non-blocking
+observation is the standing risk on numeric scoring provenance (a converter or SDK change would
+rescore old numeric samples). The reviewer could not run pytest: the checkout's Python 3.11
+interpreter was unavailable in its sandbox, so it ran isolated probes under system Python with
+stand-ins for missing dependencies. The approval therefore rests on source inspection and those
+probes. The gates are this branch's own: `review-request.py` ran all four before each request and
+refuses to emit on a red gate. Approved is not the same as independently reproduced.
