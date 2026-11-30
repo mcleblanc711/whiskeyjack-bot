@@ -824,7 +824,7 @@ have `comparison_baseline`. Only scores citing the latest observation are listed
 - **`mcp-serve` skips `configure_logging`**, as `show` does, because it writes nothing. Every
   diagnostic goes to standard error, because standard output is the protocol channel.
 
-### Deviation — `compare_arms` reaches the provider SDKs through M5-805's reader (owner question open)
+### Deviation — `compare_arms` reaches the provider SDKs through M5-805's reader (owner decision: keep the lazy import)
 
 AC1 says "a test asserts no submission or provider module is imported", and the item builds
 `compare_arms` on M5-805's reader. Those two conflict: `experiment.paired_read` imports
@@ -837,8 +837,8 @@ and calling any of the other six tools, loads none of them. Two tests assert thi
 clean interpreter: importing `query.tools` or `mcp_server`, and a sweep of the six tools. The
 socket guard and the subprocess stdio test cover what `compare_arms` actually does. The
 stricter reading would refactor `read_shadow_forecasts` out of `forecast/shadow.py` and the
-SDK's CDF call out of `forecast/cdf.py`. That changes M5-805's and M1-503's modules, so it is
-left for the owner to choose (raised in the PR).
+SDK's CDF call out of `forecast/cdf.py`. That changes M5-805's and M1-503's modules. **Owner
+decision, 2026-11-30: keep the lazy import**; the refactor is not part of this item.
 
 ### Rejected — and why not
 
