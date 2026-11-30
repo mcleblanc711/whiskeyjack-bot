@@ -492,6 +492,7 @@ version: 11
 | `ingest-resolutions` | appends resolution rows and `resolved` events | **GET**; an ntfy push per `withheld` record (M4-807) | no |
 | `score` | appends local and platform score rows and `scored` events | no | no |
 | `report` | **read-only**; writes the report under `storage.export_root` | no | no |
+| `mcp-serve` | **read-only**; one snapshot per tool call, writes nothing | no (stdio only) | no |
 | `research language-census` | **read-only**; reads AskNews artifacts | no | no |
 | `research lens-report` | **read-only** | no | no |
 | `run` | writes records | **yes** | **YES — retrieval and model calls** |
@@ -500,6 +501,12 @@ version: 11
 | `submit` | appends an attempt | **POST** | posts a forecast |
 | `tournament correct-costs` | **read-only** | no | no |
 | `tournament correct-costs --apply` | appends `cost_corrected` and back-filled AskNews `cost_settled` events | no | no |
+
+`mcp-serve` (M5-809) serves read-only, hash-cited ledger queries to an MCP client such as
+Claude Code. Register it once, at user scope, with the absolute path of your config:
+`claude mcp add whiskeyjack-ledger -- uv run --directory /path/to/whiskeyjack-bot whiskeyjack-bot
+mcp-serve --config /path/to/config.yaml`. Its diagnostics go to standard error, because standard
+output is the protocol. The tools are listed in `docs/SCHEMA.md` ("Query tools").
 
 `run` is the live paid path and `run-replay` is the free one. The money boundary is a
 **subcommand name**, not a flag, deliberately (M1-315).

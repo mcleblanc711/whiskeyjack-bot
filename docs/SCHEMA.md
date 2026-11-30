@@ -59,6 +59,7 @@ and bumping one never bumps another.
 | `ARM_SPEC_SCHEMA_VERSION` | `1.0.0` | `experiment/spec.py:ARM_SPEC_SCHEMA_VERSION` | The `spec_schema_version` a replay arm spec (M5-806) must declare. Part of the hashed spec, so it is inside every `arm_sha256`. |
 | `EXPERIMENT_STORE_SCHEMA_VERSION` | `1` | `experiment/arm_store.py:EXPERIMENT_STORE_SCHEMA_VERSION` | The experiment store's own schema (M5-806), recorded in its `experiment_schema` table with the checksum of `experiment/store_schema_001.sql`. A separate file from the ledger, never migrated by `init-ledger`; see [Experiment store](#experiment-store-experiment_store_schema_version-1). |
 | `PAIRED_REPORT_SCHEMA_VERSION` | `1` | `experiment/paired.py:PAIRED_REPORT_SCHEMA_VERSION` | The paired arm report contract below (M5-805): `pairs.jsonl`, `paired.json` and their manifest. |
+| `QUERY_SCHEMA_VERSION` | `1` | `query/tools.py:QUERY_SCHEMA_VERSION` | The ledger query tools' responses (M5-809, D66), served over MCP by `mcp-serve`; see [Query tools](#query-tools-query_schema_version-1). Stored nowhere: a response is derived on every call. |
 
 The prompt's own version (the H1 of the prompt file) and each score's
 `implementation_version` are data, stored per row, not constants: see
@@ -993,3 +994,25 @@ One row per control question in either arm, ordered by `control_record_id`.
 | `files[].name` | File name. |
 | `files[].rows` | Lines in `pairs.jsonl`; 1 for `paired.json`. |
 | `files[].sha256` | Digest of the file's bytes. |
+
+## Query tools (`QUERY_SCHEMA_VERSION` 1)
+
+`whiskeyjack-bot mcp-serve --config PATH [--experiment-store PATH ...]` serves these tools to an
+MCP client over stdio (M5-809, D66). Each call opens the ledger with `connect_readonly` inside one
+deferred transaction, reads every fact through its verified reader, and writes nothing. Every
+response carries `tool`, `query_schema_version` and `ledger_schema_version`.
+
+| Tool | Answers | Cites |
+| --- | --- | --- |
+| `find_forecasts` | Records matching filters, oldest first, paged; each item is the report's `records.jsonl` row | `record_id`, `forecast_sha256`, resolution `event_id` and `observation_sha256`, score `event_id` |
+| `get_forecast` | Prediction, stated prior, adjustments, load-bearing facts, model, prompt, cost, lifecycle events | `record_id`, `forecast_sha256`, `prompt_sha256`, `research_packet_sha256`, lifecycle `event_id` |
+| `forecast_sources` | Every supplied document, the claims citing each, uncited documents, question-background citations | `content_sha256` per document (recorded and stored, compared) |
+| `forecast_outcome` | Latest resolution; local and platform scores in separate lists | `observation_sha256`, `source_response_sha256`, score `event_id`, `implementation_version` |
+| `question_history` | Every version of one question, and the documents added or removed from its parent | `forecast_sha256`, `content_sha256` |
+| `attribution_summary` | The report's `report.json`, built in memory, with its warnings | `records_sha256` |
+| `compare_arms` | M5-805's `paired.json`, built in memory (only with `--config`) | arm ids, `samples_sha256`, `pairs_sha256` |
+
+Provider- and model-written text (document titles, authors, snippets and summaries, the question
+title, the response's free-text fields and claim text) is returned only with
+`include_text: true`, inside an `untrusted_text` object whose `notice` labels it as data.
+

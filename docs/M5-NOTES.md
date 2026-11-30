@@ -705,3 +705,253 @@ interpreter was unavailable in its sandbox, so it ran isolated probes under syst
 stand-ins for missing dependencies. The approval therefore rests on source inspection and those
 probes. The gates are this branch's own: `review-request.py` ran all four before each request and
 refuses to emit on a red gate. Approved is not the same as independently reproduced.
+
+## M5-809 — Ledger MCP: hash-cited answers about forecasts, sources and scores
+
+D66 (owner decision 2026-11-29). The ledger answered questions through `show` (one record, no
+sources), `report` (files), `export` (raw tables) or ad-hoc SQL, and ad-hoc SQL skips the
+verified readers, so its answers are not attributed. This item is a read-only query layer over
+those readers, served to an MCP client (Claude Code first) over stdio. Every answer cites the
+digest or event id the ledger already stores, so it can be checked with `show`.
+
+**Owner decisions (2026-11-29, don't re-ask):** the audience is forecasting organisations;
+local stdio first, a recorded demo later; no hosted endpoint in v1; built after M5-805 so
+`compare_arms` ships in v1.
+
+### Delivered
+
+- `src/whiskeyjack_bot/query/`: `errors.py` (`LedgerQueryError`), `args.py` (strict tool
+  argument models and `parse_arguments`), `citations.py` (`claims_of`, `join_citations`: the
+  supplied-versus-cited join M5-807 is meant to reuse), `tools.py` (`LedgerQuery` and the
+  seven tools).
+- `src/whiskeyjack_bot/mcp_server.py`: a thin adapter on the SDK's low-level `Server`.
+- `whiskeyjack-bot mcp-serve --config PATH [--experiment-store PATH ...]`.
+- `mcp>=1.28,<2` declared in `pyproject.toml`. It was already resolved at 1.28.1 through
+  `openai-agents`, so the `uv.lock` diff is the root package's two dependency lines and nothing
+  is installed. The dependency slot was claimed in `docs/TRACKS.md` anyway.
+- `docs/SCHEMA.md`: the `QUERY_SCHEMA_VERSION` row and a "Query tools" section.
+  `docs/RUNBOOK.md`: a cost-table row and how to register the server.
+- No migration, no `AppConfig` field, no change to any existing module's behaviour.
+
+### What was established by execution before designing
+
+- `show.assemble_show` imports `approval` and `submission`, both in the posting set
+  `test_experiment_harness.POSTING` that M5-805's import test forbids. So the query layer does
+  not build on `assemble_show`. It calls the lifecycle readers directly, and the import test
+  below forbids that set.
+- `experiment.paired_read` reaches `forecast.shadow`, which imports `forecast.generate` (the
+  model client), and `forecast.cdf`, which imports the pinned `forecasting_tools` SDK and,
+  through it, `asknews_sdk`, `openai` and `litellm`. Measured with a clean-interpreter
+  `sys.modules` delta, 2026-11-30. See the Deviation.
+- Both of the SDK's input-validation paths quote the offending argument: FastMCP's pydantic
+  error and the low-level server's `jsonschema` error (`Input validation error: <message>`).
+- A read-only open of a cleanly checkpointed ledger creates an empty `-wal`, as
+  `connect_readonly`'s docstring says. The byte-identity test treats an empty WAL as absent.
+- On the live ledger (read-only, 2026-11-30): 299 records. `find_forecasts`,
+  `attribution_summary` and `question_history` take about 1.2 s (they verify every record);
+  `get_forecast`, `forecast_sources` and `forecast_outcome` take about 10 ms. On the 40 latest
+  records, every supplied document is stored and every recorded `content_sha256` matches the
+  stored one. "Binary forecasts at 0.6 or above that resolved NO" is 13 records. The ledger's
+  sha256 was the same before and after.
+
+### Decision — every fact through a verified reader; SQL selects identifiers only
+
+Forecast, resolution and score facts come from `report.read_facts`, which re-hashes
+`record_json`, recomputes both resolution digests and recomputes or re-reads every score.
+Bodies come from `read_forecast_record`, documents from `load_run`/`load_documents`, lifecycle
+events from `read_history`. Only three SQL statements are written here: list record ids, probe
+that a record id exists, and look up the run a document id belongs to.
+`test_the_only_sql_selects_identifiers` pins those three by AST. Filters are applied in Python
+to verified facts, never as `WHERE` clauses on unverified columns, so a filter cannot select on
+a value the readers would have refused.
+
+### Decision — the low-level server, with the SDK's input validation off
+
+FastMCP would build each tool's arguments from a function signature and answer a bad argument
+with pydantic's text. The low-level server's `call_tool(validate_input=True)` would answer with
+`jsonschema`'s. Both echo the argument (AC6). So `build_server` registers each argument model's
+JSON schema for the client to read, passes `validate_input=False`, and `parse_arguments`
+validates instead. It re-serializes the arguments to canonical JSON, then calls
+`model_validate_json(strict=True)` and rebuilds any error through `sanitized_problems`. Strict
+JSON mode means `true` is never a question id and `"5"` is never an int. Identifier arguments
+refuse NUL and lone surrogates: JSON's `"\ud800"` decodes to one, and binding it to SQLite
+raises a `UnicodeEncodeError` that quotes it.
+
+### Decision — what is text, and what is withheld
+
+AC5 names document titles, snippets and summaries and the model's claim text. The stricter
+reading also withholds the document **author**, the **question title**, and every free-text
+field of the response: `status_quo`, `rationale_summary`, `failure_modes`,
+`source_disagreements`, `uncertainty_notes`, and the base rate's reference class and basis.
+Free-text lists are reported as counts by default. With `include_text: true` they come back in
+an `untrusted_text` object whose `notice` says the text is data, never instructions. Every tool
+description and the server's instructions say the same.
+
+Returned without `include_text`, and why:
+
+- **Canonical URL and publisher**: an audit cannot identify a document without them.
+- **Multiple-choice option labels in the prediction**: a probability is unreadable without its
+  option, and the label is validated against the question's own options at write time.
+- **The latest observation's outcome**: a resolution value (`yes`, a number, an option).
+
+### Decision — scores are never merged
+
+`forecast_outcome` and `question_history` return `scores.local` and `scores.platform` as
+separate lists. Each row has its `implementation_version` and `event_id`; platform rows also
+have `comparison_baseline`. Only scores citing the latest observation are listed;
+`stale_score_rows` counts the rest, using the report's own rule.
+
+### Decision — smaller choices, stated so they are not proposed as findings
+
+- **One snapshot per call.** `connect_readonly`, `BEGIN`, read, `ROLLBACK`, close, so an answer
+  is a state the ledger held while the worker writes. No connection outlives a call.
+- **The report's state and exclusion appear only in `find_forecasts`.** `classify` needs the
+  whole population, because `superseded` depends on other versions. `find_forecasts` reads it
+  anyway; the single-record tools would have to read all 299 records to answer one.
+- **`attribution_summary` is `build_report` in memory.** Its `records_sha256` is the digest
+  `report` would write, and a test holds it equal to a written `report.json`.
+- **`compare_arms` takes a store by index, not by path.** The operator names the stores with
+  `--experiment-store` when starting the server, so an LLM client can never point a read at a
+  file of its choosing. The tool is listed only when the server has a configuration, which
+  `mcp-serve` always has.
+- **Synchronous reads in a worker thread** (`anyio.to_thread.run_sync`), so the event loop keeps
+  serving the protocol during a read.
+- **Every result is rendered with `canonical_json` before it leaves**, so a value JSON cannot
+  carry is refused as `LedgerQueryError` and not raised as an SDK serialization error that
+  quotes it.
+- **An unexpected exception is answered with a constant sentence**
+  (`mcp_server.UNEXPECTED_FAILURE`). Its text is exactly where a value would hide.
+- **`mcp-serve` skips `configure_logging`**, as `show` does, because it writes nothing. Every
+  diagnostic goes to standard error, because standard output is the protocol channel.
+
+### Deviation — `compare_arms` reaches the provider SDKs through M5-805's reader (owner decision: keep the lazy import)
+
+AC1 says "a test asserts no submission or provider module is imported", and the item builds
+`compare_arms` on M5-805's reader. Those two conflict: `experiment.paired_read` imports
+`forecast.shadow`, which imports `forecast.generate`, and `forecast.cdf` imports
+`forecasting_tools`, which numeric scoring needs. Nothing on the `compare_arms` path *calls*
+either; they are module imports.
+
+What is built: `compare_arms` imports `paired_read` inside the call. So importing the server,
+and calling any of the other six tools, loads none of them. Two tests assert this, each in a
+clean interpreter: importing `query.tools` or `mcp_server`, and a sweep of the six tools. The
+socket guard and the subprocess stdio test cover what `compare_arms` actually does. The
+stricter reading would refactor `read_shadow_forecasts` out of `forecast/shadow.py` and the
+SDK's CDF call out of `forecast/cdf.py`. That changes M5-805's and M1-503's modules. **Owner
+decision, 2026-11-30: keep the lazy import**; the refactor is not part of this item.
+
+### Rejected — and why not
+
+- **A raw SQL tool** (D66): its answers skip hash verification. `attribution_summary` covers the
+  aggregate questions it would have served.
+- **Building on `show.assemble_show`**: it imports the posting modules (see above).
+- **FastMCP**: its argument validation echoes arguments.
+- **Path arguments for experiment stores**: they would let a client choose a file to read.
+- **A SQL `WHERE` per filter**: it would filter on unverified columns.
+
+### Deferred (do not read the absence as an omission)
+
+- **Locale facts in `forecast_sources`** (the design plan's table lists them; AC3 does not).
+- **`docs/SCHEMA.md` as an MCP resource, and the two prompts** ("audit forecast X", "why did X
+  miss") from the design plan. Neither is in the AC.
+- **Re-verifying `research_packet_sha256`.** Recomputing it needs the configuration's freshness
+  window and the research checkpoint journal (`submission_policy.require_research_artifacts`),
+  and that module imports `submission_live`. The tool reports the stamped hash and compares each
+  cited document's recorded hash with the stored one.
+- **HTTP/SSE transport and a public redacted snapshot** (D66's revisit trigger: the source-alpha
+  preprint is published, or an outside reader asks to query the data).
+
+### Standing risk — not verifiable offline
+
+- **Claude Code's own MCP client is not exercised by any test.** The SDK client and a raw
+  JSON-RPC exchange against the real process are. Registering the server and asking one
+  question is the manual check, recorded below once done.
+- **Whole-ledger tools scale linearly**: about 4 ms per record today (1.2 s at 299). At ten
+  times the records they would take about 12 s per call. Paging does not help, because the
+  filters run on verified facts.
+
+### Tests
+
+- `tests/unit/test_ledger_query.py`: each tool's answer against hand-counted fixture numbers
+  (`report_rows` plus `query_rows`, two records whose sources are stored documents, one with a
+  drifted hash); citations on every forecast in a full sweep; text gating; byte-identical
+  ledger; a write refused; the three SQL statements; import graphs; and `compare_arms` equal to
+  the `paired.json` M5-805 writes, while writing no file.
+- `tests/unit/test_mcp_server.py`: in-process client round trips (list, call every tool,
+  refusals, the unexpected-failure constant); `mcp-serve` as a real subprocess over its own
+  stdio; and a raw test that every byte on stdout is JSON-RPC.
+- `tests/property/test_ledger_query_properties.py`: argument parsing is total and leak-free over
+  arbitrary JSON; every call answers replay-stably or refuses without a leak; the join matches
+  an independent oracle and is total over wrong shapes.
+
+### Mutation testing
+
+Each mutant was run with `PYTHONDONTWRITEBYTECODE=1` (the stale-bytecode trap), and each kill
+was checked to be the intended assertion.
+
+- `parse_arguments` rendering `str(exc)` instead of `sanitized_problems`: killed by both leak
+  properties.
+- The join without its per-claim dedup: killed by the oracle property.
+- A stray `print` in the tool path: **survived the first two versions of the stdout test**.
+  The SDK client skips a non-JSON line silently, and a buffered short print is lost at exit,
+  because the SDK's stdio wrapper closes the shared buffer first. The raw test now reads stdout
+  through EOF with `PYTHONUNBUFFERED=1`, and it kills the mutant on the "not a JSON-RPC message"
+  assertion.
+
+### Review
+
+**Round 1 (`4863dad`): CHANGES REQUESTED, four blocking findings.** Each was reproduced by
+execution on `4863dad` before any fix was written.
+
+- **B1: `compare_arms` could open a socket.** The lazy import reaches litellm, which fetches its
+  pricing map over HTTP at import unless `LITELLM_LOCAL_MODEL_COST_MAP` is set. Reproduced: a
+  fresh interpreter importing `paired_read` with the variable unset made a DNS lookup for
+  `raw.githubusercontent.com`. The suite never saw it, because `tests/conftest.py` sets the
+  variable for every test and every subprocess. The deployed systemd units set it too, but a
+  server launched by an MCP client has no unit. **Fix:** `_compare_arms` sets the variable before
+  the import, unconditionally. **Test:** a fresh interpreter with the variable removed and every
+  socket entry point trapped. It calls `compare_arms` and asserts zero attempts, and that litellm
+  was absent before the call and present after, so the call is what is witnessed. Mutant
+  (assignment removed): killed.
+- **B2: SDK diagnostics echoed request values on stderr.** Reproduced against the real process:
+  `Tool '<canary>' not listed`, and pydantic `input_value=` text from the session's
+  `Failed to validate request`. Both are f-strings formatted before any filter sees them, and
+  mostly logged through the **root** logger. **Fix:**
+  `mcp_server.withhold_diagnostics`, called only by `serve_stdio` in the server process. It sends
+  every log record and captured warning to stderr as `<level> <logger>: detail withheld`, never
+  rendering the message, its arguments or a traceback. **Test:** the raw stdio test now sends
+  three canary-carrying client mistakes (unknown tool, non-object arguments, wrong-typed
+  argument). It asserts the canary is on neither stream, that each request is answered as an
+  error, and that the withheld line appeared (vacuity guard). Mutant (call removed): killed, on
+  `Tool '<canary>' not listed`.
+- **B3: an out-of-range date escaped as `OverflowError`.** Reproduced with
+  `9999-12-31T23:59:59-01:00`. **Fix:** a `UtcBound` validator refuses a bound that cannot be
+  moved to UTC (`datetime_out_of_range`). **Tests:** parametrized unit cases at both calendar
+  ends, and a property that draws aware stamps weighted to both ends with every minute offset.
+  Mutant (validator removed): killed by the property's `astimezone`.
+- **B4: the in-process round trip and the byte-identity sweep covered six tools.** **Fix:** a
+  configured in-process client lists and calls all seven, and the byte-identity sweep runs all
+  seven, `compare_arms` included, asserting the called set is the served set.
+
+**Non-blocking, carried as a backlog candidate:** reuse one snapshot when both arms name the same
+experiment store by different paths. The same behaviour exists in M5-805's base command; not
+changed here.
+
+**Round 2 (`e1a8d45`): CHANGES REQUESTED.** B1, B3 and B4 closed. One finding stayed open.
+
+- **B2 (narrowed): a failed diagnostic write fell back to the raw record.** Reproduced on
+  `e1a8d45`, with stderr failing its first write as a full disk does. `logging.Handler.handleError`
+  printed the record's original `Message`/`Arguments`, canary included, around the withheld line.
+  **Fix:** `mcp_server._WithheldHandler`, whose `handleError` drops the record. The line it would
+  have written is a constant, so nothing is lost. **Test:**
+  `test_a_failed_diagnostic_write_does_not_fall_back_to_the_raw_record`, for both SDK shapes (a
+  lazy `%s` argument on a named logger, and a pre-formatted f-string on the root logger). Mutant
+  (plain `StreamHandler`): killed on the canary assertion in both cases.
+
+**Round 3 (`71d9839`): APPROVE.** All four findings closed. The reviewer re-ran the round-2
+handler and the fixed one with stderr failing its first write: the old one leaked both shapes and
+the new one withheld both. No blocking finding met the stopping rule. The aliased-store snapshot
+observation stays a backlog candidate. The reviewer's checks ran under the sandbox's Python 3.14,
+because the checkout's 3.11 was unavailable there. The gates are this branch's own:
+`review-request.py` ran all four before each request and refuses to emit on a red gate. Approved
+is not the same as independently reproduced.
