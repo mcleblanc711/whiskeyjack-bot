@@ -982,6 +982,26 @@ class StoredDocument:
     provider: str
 
 
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def canonical_sha256(value: object) -> str | None:
+    """A sha256 hex digest in its canonical lowercase form, or None if ``value`` is not one.
+
+    A stored document's ``content_sha256`` is lowercase by its model's pattern, but the
+    forecast record's ``RecordedSource.content_sha256`` is only length-checked, so a writer
+    may record the same digest in upper case (M5-807 review round 1). Hex is
+    case-insensitive: comparing or counting digests goes through this, so ``ABC...`` and
+    ``abc...`` are one digest everywhere -- the report and the query tools alike.
+    """
+    if type(value) is not str or len(value) != 64:
+        return None
+    lowered = value.lower()
+    if not set(lowered) <= _HEX_DIGITS:
+        return None
+    return lowered
+
+
 def load_stored_documents(
     conn: sqlite3.Connection, document_ids: Sequence[str]
 ) -> dict[str, StoredDocument]:

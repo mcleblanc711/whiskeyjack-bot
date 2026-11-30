@@ -6,13 +6,15 @@ Asserted over generated records and their supplied sources, before the first rev
   class row, and each dimension's rows sum to the totals;
 - the block does not depend on the order of the records or of the source facts;
 - the block survives its persisted form: rebuilt from ``records.jsonl`` it is byte-identical;
-- a malformed input arrives as :class:`ReportError`, and no message echoes a value.
+- a malformed input -- including a JSON list or object in any field -- arrives as
+  :class:`ReportError`, and no message echoes a value.
 
 The last test measures the strategy, so none of the above can pass over one bucket.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import random
 from collections import Counter
@@ -205,7 +207,29 @@ def test_the_block_rebuilt_from_records_jsonl_is_byte_identical(
 # ── refusals ─────────────────────────────────────────────────────────────────
 
 
+_FACT_FIELDS = ("record_id", "supplied", "load_bearing_background_only", "unsupplied_citations")
+_ENTRY_FIELDS = ("source_id", "content_sha256", "provider", "publisher_class", "cited")
+# JSON's two container shapes, each carrying the canary: what a field rebuilt from a parsed
+# records.jsonl line can be when the line is not what it claims (review round 1, B2).
+_JSON_SHAPES: dict[str, Any] = {"list": [CANARY], "object": {"key": CANARY}}
+
+
+def _json_shaped(base: SourceFacts, how: str) -> list[Any]:
+    """``json:<field>:<shape>``: one field of the facts or of their one entry is a container."""
+    _, field, shape = how.split(":")
+    value = _JSON_SHAPES[shape]
+    entry = SuppliedSource("src-001", HASHES[0], "asknews", UNLABELLED, True)
+    if field in _ENTRY_FIELDS:
+        entry = dataclasses.replace(entry, **{field: value})
+    item = SourceFacts(base.record_id, (entry,), "none", 0)
+    if field in _FACT_FIELDS:
+        item = dataclasses.replace(item, **{field: value})
+    return [item]
+
+
 def _malformed(base: SourceFacts, how: str) -> list[Any]:
+    if how.startswith("json:"):
+        return _json_shaped(base, how)
     entry = SuppliedSource("src-001", HASHES[0], "asknews", UNLABELLED, True)
     if how == "provider":
         supplied: Any = (SuppliedSource("src-001", HASHES[0], CANARY, UNLABELLED, True),)
@@ -259,6 +283,11 @@ _HOWS = (
     "extra_record",
     "missing_record",
     "twice",
+    *(
+        f"json:{field}:{shape}"
+        for field in (*_FACT_FIELDS, *_ENTRY_FIELDS)
+        for shape in _JSON_SHAPES
+    ),
 )
 
 

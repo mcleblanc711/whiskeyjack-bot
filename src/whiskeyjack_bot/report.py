@@ -92,7 +92,7 @@ from whiskeyjack_bot.platform_scores import (
 from whiskeyjack_bot.query.citations import claims_of, join_citations
 from whiskeyjack_bot.query.errors import LedgerQueryError
 from whiskeyjack_bot.research.model import ResearchDocument, RetrievalProvider
-from whiskeyjack_bot.research.store import StoreError, load_stored_documents
+from whiskeyjack_bot.research.store import StoreError, canonical_sha256, load_stored_documents
 from whiskeyjack_bot.resolution import RESOLUTION_KINDS
 from whiskeyjack_bot.scoring import LOCAL_METRICS
 from whiskeyjack_bot.tournament_state import TournamentError, events
@@ -762,19 +762,26 @@ def _axis(axis: Axis, rows: Sequence[AttributionRow]) -> dict[str, Any]:
 
 
 def _is_sha256(value: object) -> bool:
-    return (
-        type(value) is str
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
+    """A digest in the canonical lowercase form :func:`read_source_facts` produces."""
+    return type(value) is str and canonical_sha256(value) == value
 
 
 def _require_source_facts(item: SourceFacts) -> None:
     """Refuse source facts that could not have come out of a valid ledger (see
-    :func:`_require_consistent`): the pure layer states its own preconditions."""
+    :func:`_require_consistent`): the pure layer states its own preconditions.
+
+    Every field's type is checked before it is hashed or compared, so a JSON-shaped value (a
+    list, an object) is refused here rather than escaping as ``TypeError`` from a set or
+    dict lookup (review round 1).
+    """
     if type(item) is not SourceFacts:
         raise ReportError("a record's source facts are not source facts")
-    if item.load_bearing_background_only not in _BACKGROUND_READINGS:
+    if type(item.record_id) is not str or not item.record_id:
+        raise ReportError("a record's source facts do not name a record")
+    if (
+        type(item.load_bearing_background_only) is not str
+        or item.load_bearing_background_only not in _BACKGROUND_READINGS
+    ):
         raise ReportError("a record's background reading is not a recognized reading")
     if type(item.unsupplied_citations) is not int or item.unsupplied_citations < 0:
         raise ReportError("an unsupplied citation count is not a non-negative integer")
@@ -1277,10 +1284,17 @@ def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceF
     )
     supplied: list[SuppliedSource] = []
     for source, use in zip(record.sources, join.sources, strict=True):
+        # The record schema checks only the length, so a digest may be recorded in upper case
+        # (review round 1): hex is case-insensitive, and the canonical form is what is matched,
+        # counted and rendered. A 64-character value that is not hex is not a digest of any
+        # document; it is refused, never repaired, and rendering it could carry text (AC4).
+        digest = canonical_sha256(source.content_sha256)
+        if digest is None:
+            raise ReportError("a supplied source's recorded content hash is not a sha256 digest")
         found = None if source.document_id is None else stored.get(source.document_id)
         if found is None:
             provider, publisher_class = UNSTORED, UNLABELLED
-        elif found.document.content_sha256 != source.content_sha256:
+        elif found.document.content_sha256 != digest:
             provider, publisher_class = HASH_MISMATCH, UNLABELLED
         else:
             if found.provider not in _RETRIEVAL_PROVIDERS:
@@ -1289,7 +1303,7 @@ def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceF
         supplied.append(
             SuppliedSource(
                 source_id=source.source_id,
-                content_sha256=source.content_sha256,
+                content_sha256=digest,
                 provider=provider,
                 publisher_class=publisher_class,
                 cited=use.cited,

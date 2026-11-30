@@ -16,11 +16,22 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from query_rows import DRIFT_RECORD, SOURCE_RECORD, TEXT_CANARY
-from source_rows import BARE_RECORD, EXA_RECORD, MIXED_RECORD, build_source_ledger
+from hypothesis import given
+from hypothesis import strategies as st
+from query_rows import DRIFT_RECORD, SOURCE_RECORD, TEXT_CANARY, _response, _seed_sourced
+from source_rows import (
+    BARE_RECORD,
+    EXA_RECORD,
+    MIXED_RECORD,
+    _hash,
+    _persist,
+    build_source_ledger,
+)
 
 import whiskeyjack_bot.report as report_module
-from whiskeyjack_bot.ledger import connect_readonly
+from whiskeyjack_bot.forecast.inputs import SourceReference
+from whiskeyjack_bot.ledger import connect, connect_readonly
+from whiskeyjack_bot.query.tools import LedgerQuery
 from whiskeyjack_bot.report import (
     HASH_MISMATCH,
     MANIFEST_FILENAME,
@@ -35,7 +46,7 @@ from whiskeyjack_bot.report import (
     write_report,
 )
 from whiskeyjack_bot.research.model import RetrievalProvider
-from whiskeyjack_bot.research.store import load_stored_documents
+from whiskeyjack_bot.research.store import canonical_sha256, load_stored_documents
 
 _PROVIDERS = ("asknews", "exa", HASH_MISMATCH, UNSTORED)
 
@@ -351,3 +362,61 @@ def test_an_id_that_cannot_name_a_stored_row_is_absent_not_an_error(
         assert load_stored_documents(conn, [document_id]) == {}
     finally:
         conn.close()
+
+
+# ── review round 1: a digest recorded in upper case (B1) ─────────────────────
+
+
+def _seed_with_digest(ledger: Path, record_id: str, question_id: int, recorded: str) -> None:
+    """One submitted record citing one stored asknews document, its digest recorded as given."""
+    conn = connect(ledger)
+    try:
+        (document_id,) = _persist(conn, f"run-{record_id}", question_id, "asknews", [7])
+        sources = [
+            SourceReference(
+                source_id="src-001",
+                document_id=document_id,
+                canonical_url="https://asknews.example.org/upper",
+                content_sha256=recorded,
+            )
+        ]
+        facts = [{"claim": "Fact", "source_ids": ["src-001"]}]
+        response = _response(question_id, facts, ["src-001"])
+        response = response.model_copy(update={"evidence_adjustments": []})
+        _seed_sourced(conn, record_id, question_id, sources, response, f"run-{record_id}")
+    finally:
+        conn.close()
+
+
+def test_a_digest_recorded_in_upper_case_is_the_same_document(ledger: Path, tmp_path: Path) -> None:
+    """The record schema length-checks ``content_sha256`` only, so the public writer accepts an
+    upper-case digest. Hex is case-insensitive: the document is attributed to its provider, not
+    to ``hash_mismatch``, and the canonical lowercase digest is what is rendered."""
+    _seed_with_digest(ledger, "rec-upper", 301, _hash(7).upper())
+    write_report(ledger, tmp_path / "out")
+    (entry,) = _line(tmp_path / "out", "rec-upper")["supplied_sources"]
+    assert (entry["provider"], entry["content_sha256"]) == ("asknews", _hash(7))
+    # The query tool's per-record view gives the same answer (one canonical form).
+    query = LedgerQuery(ledger)
+    (source,) = query.call("forecast_sources", {"record_id": "rec-upper"})["sources"]
+    assert source["content_sha256_matches_stored"] is True
+
+
+def test_a_recorded_digest_that_is_not_hex_is_refused_without_echoing_it(
+    ledger: Path, tmp_path: Path
+) -> None:
+    planted = (TEXT_CANARY + "-" * 64)[:64]
+    _seed_with_digest(ledger, "rec-not-hex", 302, planted)
+    with pytest.raises(ReportError, match="not a sha256 digest") as caught:
+        write_report(ledger, tmp_path / "out")
+    assert TEXT_CANARY not in str(caught.value)
+    assert not (tmp_path / "out").exists()
+
+
+@given(value=st.one_of(st.text(max_size=70), st.binary(max_size=70), st.integers(), st.none()))
+def test_canonical_sha256_is_total_and_case_insensitive(value: object) -> None:
+    canonical = canonical_sha256(value)
+    if canonical is not None:
+        assert canonical_sha256(canonical) == canonical
+        assert canonical_sha256(canonical.upper()) == canonical
+        assert type(value) is str and value.lower() == canonical

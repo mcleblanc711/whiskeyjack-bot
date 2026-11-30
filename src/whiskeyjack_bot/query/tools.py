@@ -78,7 +78,12 @@ from whiskeyjack_bot.report import (
     read_facts,
     record_row,
 )
-from whiskeyjack_bot.research.store import StoreError, StoredDocument, load_stored_documents
+from whiskeyjack_bot.research.store import (
+    StoreError,
+    StoredDocument,
+    canonical_sha256,
+    load_stored_documents,
+)
 
 if TYPE_CHECKING:
     from whiskeyjack_bot.config import AppConfig, _StrictModel
@@ -431,8 +436,12 @@ def forecast_sources(conn: sqlite3.Connection, args: RecordTextArgs) -> dict[str
             "content_sha256": source.content_sha256,
             "stored": found is not None,
             # The document the forecast cited is the document that is stored, byte for byte.
+            # Through the shared canonical form, so this agrees with the report's
+            # hash_mismatch bucket on a digest recorded in upper case (M5-807 round 1).
             "content_sha256_matches_stored": (
-                None if found is None else found.document.content_sha256 == source.content_sha256
+                None
+                if found is None
+                else found.document.content_sha256 == canonical_sha256(source.content_sha256)
             ),
             "document": None if found is None else _document_view(found),
             "cited": use.cited,

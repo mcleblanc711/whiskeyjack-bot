@@ -679,7 +679,7 @@ members, written `<exclusion>`.
 | `state` | The record's `RecordState`. |
 | `supplied_sources` | Every document the forecast was supplied, in supplied order (M5-807). |
 | `supplied_sources[].source_id` | The id the forecast's claims cite it by. |
-| `supplied_sources[].content_sha256` | The recorded digest of its bytes. |
+| `supplied_sources[].content_sha256` | The recorded digest of its bytes, in canonical lowercase hex (`research/store.py:canonical_sha256`); a recorded value that is not a hex digest refuses the report. |
 | `supplied_sources[].provider` | Its provider bucket: the stored run's provider, `unstored` or `hash_mismatch`. |
 | `supplied_sources[].publisher_class` | Its publisher-class bucket; `unlabelled` until M1-369. |
 | `supplied_sources[].cited` | True when at least one claim cites it. |

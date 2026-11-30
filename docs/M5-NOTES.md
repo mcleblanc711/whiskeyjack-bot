@@ -1089,7 +1089,28 @@ Live, both reserved buckets are empty (0 and 0). The fixture reaches both.
 Distinct counts do not add across rows or records, and `SCHEMA.md` says so. `supplied` and
 `cited` do add.
 
-### Decision — AC2 takes the stricter reading, and states the other one
+### Decision — digests are compared, counted and rendered in canonical lowercase (review round 1)
+
+The forecast record's `RecordedSource.content_sha256` is checked for length only, while a stored
+document's is lowercase by its model's pattern. So the public writer accepts a digest recorded
+in upper case, and round 1 showed that the first version refused the whole report on one.
+
+Hex is case-insensitive. `research/store.py:canonical_sha256` returns the lowercase form of any
+64-character hex string, or `None`, and it is the one form used everywhere:
+
+- matching against the stored document (provider versus `hash_mismatch`)
+- `distinct_cited`
+- `records.jsonl`
+- the query tool's `content_sha256_matches_stored`
+
+Without that last one, the report and `forecast_sources` would disagree on the same record.
+
+A recorded value that is 64 characters but not hex is not a digest of anything. It is refused
+with `ReportError` and not echoed. It is not repaired or bucketed, because rendering it could
+carry text into `records.jsonl` (AC4). The pipeline never writes one: its digests come from
+`ResearchDocument`, which is pattern-checked.
+
+
 
 "Forecasts whose load-bearing facts cite only the question background" means **every**
 load-bearing fact is background-only, and there is at least one such fact
@@ -1231,8 +1252,8 @@ A reach test requires at least 20 hits each of:
 
 ### Mutation testing
 
-Each mutant was planted with `__pycache__` cleared before and after (lesson 8). All 11 were
-killed:
+Each mutant was planted with `__pycache__` cleared before and after (lesson 8). All 16 were
+killed (11 before round 1, 5 for its findings):
 
 | Mutant | Killed by |
 |---|---|
@@ -1247,7 +1268,36 @@ killed:
 | distinct by entry instead of by bytes | hand counts (unit) and partition (property) |
 | count excluded records' entries | partition (unit and property) |
 | drop the source-facts coverage check | malformed `extra_record` (property) |
+| lowercase-only digest check (round 1, B1) | upper-case digest test |
+| query tool compares the raw recorded digest (B1) | upper-case digest test |
+| render the raw recorded digest (B1) | upper-case digest test |
+| no type check on `record_id` (B2) | malformed `json:record_id:list` (property) |
+| no type check on the background reading (B2) | malformed `json:load_bearing_background_only:list` (property) |
 
 The distinct-by-entry mutant first survived the property file except through the reach
 measurement. The partition property now asserts `distinct_cited` exactly, and kills it on its
 own.
+
+### Review
+
+**Round 1, on `ef8a691`: CHANGES REQUESTED, two blocking findings.** Both were reproduced by
+execution on the pinned commit before any fix.
+
+- **B1: a valid upper-case digest refused the whole report.** Reproduced through the production
+  draft builder and projection: `write_report` raised "a supplied source's content hash is not
+  a sha256 digest" and wrote nothing. Fixed with `canonical_sha256` (see the Decision above).
+  The query tool uses the same form, so the two cannot disagree. Regression tests cover an
+  upper-case digest of a stored document (attributed to asknews, rendered lowercase, and the
+  tool reports a match), a non-hex 64-character value (refused, canary not echoed), and a
+  property that `canonical_sha256` is total and case-insensitive.
+- **B2: a JSON-shaped field escaped as `TypeError`.** Reproduced: a list for
+  `load_bearing_background_only` or for `record_id` raised `TypeError` from set or dict
+  membership, in both `sources_block` and `render_records`. Fixed by type-checking both fields
+  before they are hashed. The malformed-shape table gains a list and an object for every field
+  of `SourceFacts` and of `SuppliedSource` (18 shapes).
+- **Non-blocking: replay the block from `records.jsonl` alone, score cells included.**
+  **Deferred** as a backlog candidate. The block's score cells come from `_score_cells`, the
+  same function as every axis's, and rebuilding `AttributionRow`s from `records.jsonl` would be
+  a property of the whole report, not of this block. The current property rebuilds every
+  `SourceFacts` from the file. The reconciliation unit test recounts every total from the file.
+
