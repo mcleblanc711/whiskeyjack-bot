@@ -95,7 +95,11 @@ _WHAT: Final = "attribution report"
 # D43). `bot-testing-area` is Metaculus's test area and `minibench` is the pre-launch slug the
 # 2026-09-03 rehearsal ran under; the live series records carry their numeric project ids
 # (33122, 33125). Excluded records stay in `records.jsonl`, marked, and are counted.
-TEST_TOURNAMENTS: Final[tuple[str, ...]] = ("bot-testing-area", "minibench")
+# `32977` is the testing area's numeric project id: the worker persists a numeric project as
+# text, and the committed rehearsal profile (`config/tournament-cup-rehearsal.yaml`) forecasts
+# under it, so the slug alone would let a rehearsal record into every summary and every replay
+# arm (M5-805 review round 1). No live record carried it when it was added (2026-11-29).
+TEST_TOURNAMENTS: Final[tuple[str, ...]] = ("bot-testing-area", "minibench", "32977")
 
 # A cell or bin with fewer observations than this is flagged `small_sample` (owner decision
 # 2026-09-23, D43). The conventional minimum for a mean's normal approximation; it is a flag
@@ -558,24 +562,18 @@ def _score_cells(rows: Sequence[AttributionRow]) -> list[dict[str, Any]]:
     ]
 
 
-def _calibration(rows: Sequence[AttributionRow]) -> dict[str, Any]:
-    """Binary records whose latest observation is resolved, in the fixed bins."""
+def calibration_cells(points: Sequence[tuple[float, int]]) -> dict[str, Any]:
+    """``(probability, outcome)`` points in the fixed bins: the report's calibration block.
+
+    Pure and order-independent (each bin's forecasts are sorted before they are summed). An
+    outcome is ``1`` for yes and ``0`` for no. Shared with the paired arm report (M5-805), whose
+    per-arm bins must be the same bins as this report's.
+    """
     members: list[list[tuple[float, int]]] = [[] for _ in CALIBRATION_BIN_EDGES[:-1]]
-    for row in rows:
-        facts = row.facts
-        if (
-            facts.question_type not in CALIBRATION_QUESTION_TYPES
-            or row.state not in _RESOLVED_STATES
-        ):
-            continue
-        resolution = facts.resolution
-        if facts.probability_yes is None or resolution is None:
-            raise ReportError("a resolved binary record lacks its probability or its observation")
-        outcome = _BINARY_OUTCOMES.get(resolution.outcome or "")
-        if outcome is None:
-            raise ReportError("a resolved binary record's outcome is neither yes nor no")
-        probability = facts.probability_yes + 0.0
-        members[calibration_bin(probability)].append((probability, outcome))
+    for probability, outcome in points:
+        if type(outcome) is not int or outcome not in (0, 1):
+            raise ReportError("a calibration outcome is neither yes nor no")
+        members[calibration_bin(probability)].append((probability + 0.0, outcome))
     bins = []
     for index, contents in enumerate(members):
         n = len(contents)
@@ -592,6 +590,26 @@ def _calibration(rows: Sequence[AttributionRow]) -> dict[str, Any]:
         )
     n = sum(len(contents) for contents in members)
     return {"n": n, "small_sample": n < SMALL_SAMPLE_THRESHOLD, "bins": bins}
+
+
+def _calibration(rows: Sequence[AttributionRow]) -> dict[str, Any]:
+    """Binary records whose latest observation is resolved, in the fixed bins."""
+    points: list[tuple[float, int]] = []
+    for row in rows:
+        facts = row.facts
+        if (
+            facts.question_type not in CALIBRATION_QUESTION_TYPES
+            or row.state not in _RESOLVED_STATES
+        ):
+            continue
+        resolution = facts.resolution
+        if facts.probability_yes is None or resolution is None:
+            raise ReportError("a resolved binary record lacks its probability or its observation")
+        outcome = _BINARY_OUTCOMES.get(resolution.outcome or "")
+        if outcome is None:
+            raise ReportError("a resolved binary record's outcome is neither yes nor no")
+        points.append((facts.probability_yes + 0.0, outcome))
+    return calibration_cells(points)
 
 
 def _model_cost(rows: Sequence[AttributionRow]) -> dict[str, Any]:

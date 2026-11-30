@@ -1,0 +1,27 @@
+{
+  "spec_schema_version": "1.0.0",
+  "name": "smoke-a1-33125",
+  "model": "openrouter/openai/gpt-6-astra",
+  "reasoning_effort": "high",
+  "prompt": {
+    "path": "../../prompts/forecaster-tournament.md",
+    "version": "1.5.0",
+    "sha256": "cbcd738dd81047804c42095f12e498fc462689723d7e9b39374d870691a3bb21"
+  },
+  "transform": {
+    "kind": "no_research"
+  },
+  "samples": 1,
+  "selection": {
+    "record_ids": [
+      "01a0c404-7a89-754c-841d-1370040b4e18",
+      "01a0c406-385a-73fd-b0ea-530fd0c7a7c9",
+      "01a0c408-08b1-7505-a3ff-28f5a880d728",
+      "01a0c409-ec39-7359-abe3-1804eaa1a300",
+      "01a0c40b-4180-7146-b3a4-4f23e1277e43",
+      "01a0c40c-cc14-7766-bcd3-30c371b3297d",
+      "01a0c40e-5969-70e8-aec7-c1428c869b67",
+      "01a0c410-3c2e-75f2-9941-4b9f23a44a6d"
+    ]
+  }
+}

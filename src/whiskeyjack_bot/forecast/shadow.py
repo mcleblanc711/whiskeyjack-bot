@@ -36,6 +36,7 @@ under a different prompt, which measures the prompt, not the lens.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -377,11 +378,36 @@ def read_shadow_forecasts(
         raise ShadowForecastError("the shadow forecasts could not be read") from None
 
 
+_TEXT_COLUMNS = (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+
+
 def _stored(row: tuple[Any, ...]) -> StoredShadowForecast:
+    """One row, read back strictly (M5-805): every column typed, the record re-hashed.
+
+    The paired report scores this record, so it must attest to itself the way
+    ``forecast/store.py:read_forecast_record`` makes a forecast record do: the stored
+    ``record_sha256`` is recomputed from ``record_json``, and the record names this row.
+    """
     try:
+        if len(row) != 15 or any(type(row[index]) is not str for index in _TEXT_COLUMNS):
+            raise ValueError
+        if type(row[2]) is not int or type(row[14]) is not int or row[14] < 0:
+            raise ValueError
+        if row[12] is not None and type(row[12]) is not str:
+            raise ValueError
+        if row[13] is not None and (type(row[13]) is not float or not math.isfinite(row[13])):
+            raise ValueError
         runs = json.loads(row[7])
         if type(runs) is not list or any(type(run) is not str for run in runs):
             raise ValueError
+        record = record_from_json(row[10])
+        if record_sha256(record) != row[11] or record.record_id != row[0]:
+            raise ValueError
+        if record.question_id != row[2] or record.tournament_id != row[3]:
+            raise ValueError
+    except (ValueError, TypeError, RecursionError, ForecastRecordError):
+        raise ShadowForecastError("a stored shadow forecast could not be read back") from None
+    try:
         return StoredShadowForecast(
             shadow_forecast_id=row[0],
             control_record_id=row[1],
@@ -393,7 +419,7 @@ def _stored(row: tuple[Any, ...]) -> StoredShadowForecast:
             retrieval_run_ids=tuple(runs),
             prompt_version=row[8],
             prompt_sha256=row[9],
-            record=record_from_json(row[10]),
+            record=record,
             record_sha256=row[11],
             raw_output_path=row[12],
             cost_usd=row[13],

@@ -63,6 +63,22 @@ ROOT = Path(__file__).resolve().parents[2]
 # --- fixtures -------------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _testing_area_as_a_live_tournament(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The harness forecasts in the testing area (project 32977): a test profile may activate
+    nothing else. M5-805's review round 1 added that numeric id to the excluded tournaments, so
+    a rehearsal record can never enter a replay arm. These tests are about the harness, not the
+    exclusion list, so the id is lifted here, standing in for a live tournament's record.
+    ``test_a_testing_area_record_never_enters_a_replay_arm`` checks the real list."""
+    from whiskeyjack_bot import report
+
+    monkeypatch.setattr(
+        report,
+        "TEST_TOURNAMENTS",
+        tuple(t for t in report.TEST_TOURNAMENTS if t != "32977"),
+    )
+
+
 @pytest.fixture(scope="module")
 def template(tmp_path_factory: pytest.TempPathFactory) -> LiveCase:
     return build_live(tmp_path_factory.mktemp("experiment-template") / "live")
@@ -1097,3 +1113,15 @@ def test_a_spec_whose_prompt_path_is_unusable_exits_2_with_no_traceback(
     assert cli.main(arguments) == 2
     assert "refused" in capsys.readouterr().out
     assert not _store(tmp_path).exists()
+
+
+def test_a_testing_area_record_never_enters_a_replay_arm(
+    case: LiveCase, live: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the real exclusion list (M5-805 review round 1) the harness's own record, made in
+    the testing area, is outside the population an arm draws from."""
+    from whiskeyjack_bot import report
+
+    monkeypatch.undo()
+    assert "32977" in report.TEST_TOURNAMENTS
+    assert runner.population(live) == ()

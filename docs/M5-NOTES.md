@@ -394,3 +394,314 @@ virtualenv's interpreter was unavailable to it. Its approval rests on source and
 inspection. The gates are this branch's own: `review-request.py` ran all four before each
 request and refuses to emit on a red gate, and CI's `quality-gate` passed on the PR. Approved
 is therefore not the same as independently reproduced.
+
+## M5-805 — Paired arm report: two arms on the same resolved questions
+
+Wave 27 (D62, D65; owner decisions 2026-11-29). Every replay arm exists to answer one question:
+does B score better than A on the same questions? For two of this account's forecasts on one
+question the difference in Metaculus spot peer score is exactly `k` times the difference in local
+log score, `k` = 100 for binary and multiple choice and 50 for numeric and discrete, because the
+other forecasters cancel (`docs/M4-NOTES.md` "the paired identity"). So this report measures
+tournament points directly. It reads A0 for D60 and D61, A1 to A6 for the source-alpha study
+(`docs/SOURCE-ALPHA.md`), A9 for prompt 1.6.0, and, today, the shadow lens pair (AC6).
+
+**Owner decisions (2026-11-29, plan time):**
+- Build **both** pair sources now: replay against replay, and the shadow lens pair
+  (`shadow_forecasts`, 020) with AC6. The live ledger has 0 shadow rows, so the shadow path is
+  tested on fixtures only. M1-614's live labelled arms will be a third source;
+  `paired.PairSource` is the seam.
+- **Complete sample sets only.** A question enters only if every sample index of both arms is a
+  forecast.
+- A second ~$2 smoke arm (ceiling $5) is allowed for the end-to-end check.
+
+### Delivered
+
+- `src/whiskeyjack_bot/experiment/paired.py`: the pure statistics. `difference`,
+  `cluster_bootstrap`, `sign_test`, `comparison_table`, `build_paired_report`, `pair_row`,
+  `excluded_row`, `PAIRED_REPORT_SCHEMA_VERSION`.
+- `src/whiskeyjack_bot/experiment/paired_read.py`: the verified readers (`read_replay`,
+  `read_shadow`), `score_record`, and `write_replay_report` / `write_shadow_report`.
+- `src/whiskeyjack_bot/experiment/population.py`: `population` and `settings_sha256`, moved
+  unchanged out of `runner.py` so the report need not import the runner, which imports the
+  priced client and the spend journal.
+- `whiskeyjack-bot experiment report --ledger --store [--store-b] --arm-a --arm-b --config
+  --output`, and `whiskeyjack-bot experiment report-shadow --ledger --config --output`.
+- Seams in existing modules, each additive:
+  - `arm_store.open_store_readonly` (never creates, never sets a pragma) and `arm_store.read_arm`
+    (recomputes the spec's hash, re-parses it, checks its canonical form and the selection
+    digest);
+  - `forecast/shadow.py:_stored` now re-hashes `record_json` against `record_sha256`, checks the
+    record names its row, and types every column. It had no `src/` caller before this item;
+    the report is the first thing that scores a shadow, so it is the first that needs the record
+    to attest to itself;
+  - `research/lens_report.py:summarize_checkpoint`, one checkpoint by its journal event id;
+  - `report.py:calibration_cells`, the calibration block as a pure function of points, so the
+    paired report's per-arm bins are the attribution report's bins. `report.json` is unchanged.
+- `docs/SCHEMA.md`: the Versions row and the "Paired report contract" section, held to the files
+  by a total-partition test (`tests/unit/test_paired_shadow.py`).
+- No migration, no dependency, no `AppConfig` field.
+
+### What was established by execution before designing
+
+Read-only on the live ledger (`mode=ro`), 2026-11-29. **Numeric and discrete records store
+percentiles, not the posted CDF**, so a numeric arm forecast can only be scored by rebuilding the
+CDF. Whether that is sound was measured on all 135 scored numeric and discrete records, not
+assumed:
+
+- the record's `lower_bound`, `upper_bound`, `zero_point`, open-bound flags and `cdf_size − 1`
+  equal the `scaling` block of the stored `source_response` on all 135;
+- `build_numeric_cdf(record.forecast, numeric_calibration, record.question)` reproduces the
+  **posted** CDF (`my_forecasts.latest.forecast_values`) on all 135;
+- `score_continuous` on the rebuilt CDF reproduces **Metaculus's own** spot baseline score to
+  4.3e-14 on all 135.
+
+### Decision — the measure, and why it is points
+
+The per-question difference is B minus A in spot peer points: the mean of B's sample log scores
+minus the mean of A's, times `k`. The mean over samples is SOURCE-ALPHA's pre-registered rule
+("the arm's score minus the mean score of the control's three samples"), applied to both sides,
+so a multi-sample treatment is not scored on its luckiest sample. It is deliberately **not** the
+score of an aggregated forecast: aggregation is M1-410's rule, and A0 exists to measure whether
+it helps. Averaging probabilities here would decide that question by the report's construction.
+
+### Decision — the population, and what keeps synthetic records out (AC4)
+
+There is no synthetic flag in the ledger. What keeps fixtures out is that every control is
+re-read from `--ledger` through `read_forecast_record`, and a question enters only if it is in
+the population M5-806 selects arms from (`experiment/population.py:population`): the latest
+posted version of each question outside `report.py:TEST_TOURNAMENTS`, latest observation
+resolved. Classification runs over **all** records, because "latest posted version" needs every
+version. The resolution is read at report time, so a question annulled after the arm ran leaves
+the comparison, listed as `not_in_population`.
+
+### Decision — refuse, never exclude, when an input is not what it claims
+
+Each of these refuses the whole report:
+- a control the ledger does not hold, or a sample whose control hash disagrees with the ledger's
+  record (the store was written against another ledger);
+- an arm record about another question than its control (question, post, tournament, type, or
+  the question block itself; this is also what guarantees both arms share the numeric scaling);
+- a sample index beyond the spec, a sample of another arm, a sample for a record outside the
+  arm's frozen selection, two samples at one index;
+- either arm's `settings_sha256` differing from `settings_sha256(--config)`: the CDF rebuild
+  depends on the numeric calibration;
+- a forecast that cannot be scored, or a CDF that cannot be rebuilt.
+
+Excluding instead would make the result depend on corruption. Dropping an unscorable sample in
+particular biases toward the arm that produced it. Exclusion is reserved for the ordinary reasons
+a paired comparison has, each listed per question with its side: `only_in_a`, `only_in_b`,
+`sample_missing` (no row: never bought, ceiling stop, gate refusal), `generation_failed`,
+`outcome_unknown`, `not_in_population`, and the shadow reasons.
+
+### Decision — the interval, and why it is exactly antisymmetric
+
+A percentile bootstrap over posts, 10,000 resamples. Each statistic is the drawn posts' summed
+differences over the number of questions drawn (a ratio estimator), so a post of three
+subquestions weighs three questions, as it does in the estimate. Each question-type table
+resamples its own posts, so a sparse type is never divided by zero.
+
+Randomness is `shake_256(seed, table, resample)`, M5-806's "randomness is a hash" rule, with a
+**constant** seed `M5-805/1` written into every report. A seed derived from the arm hashes would
+change with which arm is called A. Every sum is `math.fsum` (exact, order-free), every mean one
+division clamped into the range it averages, and the interval uses symmetric order statistics
+(`m[249]`, `m[9750]`) without interpolation. Together these make swapping A and B negate the
+estimate and the interval exactly, as numbers: a zero stays `+0.0` in both directions (IEEE
+subtraction of equal values gives `+0.0` either way), so the equality is numeric, not bitwise at
+zero. A property test asserts it. Measured: 10,000 resamples
+over 300 posts take 1.1 s for one table (2026-11-29, this machine).
+
+### Decision — what is claimed (AC2)
+
+A difference is claimed only when the interval excludes zero **and** the table has at least 30
+posts (`report.SMALL_SAMPLE_THRESHOLD`). With one post, or a constant difference, a bootstrap
+interval collapses to a point that "excludes zero" without meaning anything. The 8-question
+smoke pair therefore reads "no difference claimed" whatever its numbers are. A claim is made in
+either direction (`b_scores_higher`, `b_scores_lower`): a result against the hypothesis is
+reported like any other (SOURCE-ALPHA "Reported whatever the result").
+
+A constant non-zero difference across 30 or more posts gives a point interval away from zero and
+**is** claimed: every post moved the same way, and the post-level sign test agrees. The floor is
+on posts, not on spread; a degenerate interval below the floor is what it guards against.
+
+### Decision — smaller choices, stated so they are not proposed as findings
+
+- **Sign test** exact and two-sided (`math.comb`, `Fraction`), primary **by post** (the sign of
+  each post's summed difference); the by-question test sits beside it, marked
+  `ignores_clustering`. Exact ties are dropped and counted.
+- **Brier** is secondary, binary and multiple choice only, B minus A, `lower_is_better`. No
+  interval: the pre-registered interval is on the primary measure.
+- **Calibration** per arm: binary paired questions, one point per sample, the attribution
+  report's ten bins through the shared `calibration_cells`. Multiple choice and numeric
+  calibration are out of scope there, so here.
+- **Noise floor**: square root of the mean within-question sample variance, in points, by type,
+  for each arm with at least two samples. SOURCE-ALPHA's "within-question standard deviation
+  across A0's samples".
+- **Cost** in integer micro-USD: every stored sample of the arm, and the paired subset; unknown
+  costs are counted, never read as zero; held reservations reported.
+- **Warnings**, not refusals, when the arms' prompts or provider-reported models differ: those
+  can be the treatment. Settings differing is a refusal, for the CDF reason above.
+- **No timestamp and no path** in any file, the manifest included: AC3 requires a second run to
+  be byte-identical, and a path would make a report of a copied store differ. The attribution
+  report's manifest stamps `generated_at_utc`; this one does not, on purpose.
+- **Two subcommands** rather than one with a `--shadow` mode, so neither has conditionally
+  required arguments.
+
+### Deviation — the shadow pair is not a D62 comparison, and is reported anyway
+
+D62: "Its control is always re-run under the arm's own settings, never taken from the stored live
+forecast." The shadow pair's control **is** the stored live forecast, and the shadow differs in
+prompt and evidence together, the confound D65 cites for replacing it with an M1-614 live arm.
+The owner chose to build it now (AC6 as filed). It is therefore labelled in the data, not only in
+these notes: `d62_comparison: false`, `confounds: [control_not_rerun, prompt, evidence]`, and
+the verdict text says no difference is attributed to the lens even when the interval excludes
+zero.
+
+AC6's lens facts come from `summarize_checkpoint` and count what the lens **collected**, before
+the shadow's freshness filter, not what the shadow's model was shown. The block says so in
+`counts_what`. Shadow numeric pairs rebuild both CDFs under the report's configuration, because a
+live control's configuration at forecast time is not recorded beside it.
+
+### Rejected — and why not
+
+- **Scoring against the stored live forecast in the replay source.** D62 forbids it: live
+  records span effort levels and prompts. An arm's control is its own identity arm.
+- **numpy for the bootstrap.** It is only a transitive dependency, and `Generator` streams are
+  not a promise across versions. A hash costs about a second per table and is the same everywhere.
+- **Excluding a question whose forecast cannot be scored.** It biases toward the failing arm;
+  see the refusal decision.
+- **Mean of the samples that succeeded** (owner decision: complete sets only). An arm that fails
+  more often would be scored on a different mix of questions.
+
+### Deferred (do not read the absence as an omission)
+
+- **M1-614's live labelled arms** as a third source, when that table exists.
+- **The RQ2 regression** (score on class shares with question fixed effects) and partial pooling:
+  that is the random-subset analysis, a different estimator over A2's six subsets, not a paired
+  difference.
+- **Benjamini-Hochberg** across the pre-registered hypotheses: it operates over several reports,
+  and belongs to whatever assembles them.
+- **The minimum detectable effect** from A0's variance: SOURCE-ALPHA's first amendment, written
+  once A0 has run. The noise floor this report prints is its input.
+- **A bootstrap interval on Brier.** Secondary measure, stated without one.
+
+### Standing risk — not verifiable offline
+
+- **The CDF rebuild matches the posted CDF today** (135 of 135). A change to `forecast/cdf.py`,
+  the SDK pin or the numeric calibration would score old numeric arm samples differently than
+  they were posted. The settings digest catches a calibration change; a code change would not.
+
+### The smoke pair, run end to end (owner OK, $5 ceiling, 2026-11-29)
+
+Arm B `smoke-a1-33125` (`4e9c136a…`, `no_research`) was run on exactly the 8 records of M5-806's
+smoke arm A `smoke-a0-33125` (`7c832cc2…`, identity), named by `record_ids` rather than `limit`,
+so the two cover the same questions. 8 of 8 passed the fidelity gate; 8 forecasts, **$0.89**
+(A cost $1.75). Both specs are committed under `experiments/arms/` and hash to the arms in the
+store.
+
+`experiment report` on the pair, twice: 8 questions on 8 posts, nothing excluded; B minus A
+**+10.38 points**, interval **[+1.39, +21.55]**; by post 6 positive, 1 negative, 1 tie
+(p = 0.125); verdict **`no_difference_claimed`**, because 8 posts is under the 30-post floor
+even though this interval excludes zero. That is the guard doing its job on a degenerate sample,
+not a finding about retrieval. Both runs' three files were byte-identical, and the store's sha256
+was unchanged.
+
+### Mutation testing
+
+24 mutants over `paired.py`, `paired_read.py`, the shadow reader and the store opener, each run
+against the three M5-805 test files on a copy of the tree with a fresh bytecode prefix (the
+same-size, same-second `__pycache__` trap). **20 killed first time.** The four survivors each got
+a test, and all four were confirmed killed on re-run:
+
+- `noise_n` (divide by `n` instead of `n − 1`): the noise floor was exercised, never valued.
+  Now pinned at `100 ln 2 / √2` for samples at ln 0.5 and ln 0.25.
+- `brier_sign` (A minus B): now recomputed from each row's own Brier scores.
+- `shadow_duplicate` (check removed): 020 allows one shadow per lens *checkpoint*, so a second
+  checkpoint can carry a second shadow for one control; the test writes exactly that.
+- `lens_counts` (`local_independent_reports` zeroed): survived **twice**. The first new test
+  compared the block with the harness checkpoint's own summary, but that checkpoint gains no
+  local report, so 0 = 0 under the mutant. The vacuous-property class again
+  (`docs/LESSONS.md`); killed by summing two summaries with different non-zero counts.
+  That kill was itself **false** at first: the new test's helper took a `local` parameter and
+  was called with an `origin` keyword `local=3`, so it raised `TypeError` with or without the
+  mutant, and the mutation run counted the error as a kill. The full gate caught it. Fixed, and
+  the mutant re-run: it now fails on `assert 0 == 2`. A kill only counts if the test passes on
+  the real code first.
+
+Every killing test is named in the run's output; the guards each refusal test targets are all on
+the list (settings, control hash, same question, population, index, selection, outcome-unknown,
+shadow hash, spec hash, `mode=ro`).
+
+
+### Review
+
+**Round 1, candidate not accepted (`5efef12`).** `review-runner.py` rejected the answer as
+"missing or mismatched reviewed commit": its first line named the right commit followed by two
+trailing spaces (a markdown line break), and the validator compares the line exactly. Under the
+contract a failed candidate consumes no round. Its findings were still read as information and
+each was **reproduced by execution against `5efef12` before any fix**:
+
+- **B1: the testing area under its numeric id entered the comparison.** Reproduced: a control in
+  tournament `32977` was paired. `32977` is the testing project (`docs/LAUNCH-REHEARSAL.md`,
+  `config/tournament-cup-rehearsal.yaml`) and the worker persists the numeric id as text. It was
+  this item's own standing-risk note; the reviewer showed the branch depends on the rule and
+  extends its reach to paired scores. Fixed in `report.TEST_TOURNAMENTS` (so the attribution
+  report and replay-arm selection exclude it too; no live record carries it). Both test
+  harnesses forecast in the testing area, because a test profile may activate nothing else, so
+  their fixtures lift only that id, and two new tests check the real list excludes the
+  harnesses' own records from the paired report and from replay-arm selection.
+- **B2: an ordinary exclusion could mask corruption.** Reproduced both: a forecast bound to the
+  wrong question was reported as `sample_missing` when another index was missing; a selected
+  control the ledger lacks was reported as `not_in_population`. Now every selected control and
+  every stored forecast's question binding is verified **before** any exclusion is decided.
+- **B3: the shadow arm's totals dropped stored rows once a question left the comparison.**
+  Reproduced: after annulment both arms showed `all_samples: 0`. Totals now count every stored
+  shadow and every referenced control before filtering; the paired subtotals come from the
+  included pairs.
+- **B4: raw exceptions from public helpers.** Reproduced: `TypeError` from an unhashable question
+  type and `UnicodeEncodeError` from a non-ASCII seed. Every public entry point now types its
+  inputs; a seed is UTF-8 (a lone surrogate is refused, value withheld). The corruption
+  property gained unhashable shapes, and a new property draws arbitrary seed text.
+- **Non-blocking:** the point-interval policy and the signed-zero wording are stated above;
+  numeric scoring provenance is already the standing risk on the CDF rebuild.
+
+**Round 1, accepted (`5676ef4`): CHANGES REQUESTED, three blocking findings.** Each reproduced
+by execution against `5676ef4` before any fix:
+
+- **B1: a missing index could hide an unscorable forecast.** Reproduced: a multiple-choice
+  sample that never priced the resolved option, beside a missing index, was reported
+  `sample_missing`; the public writer accepts such a record. Every stored forecast on an
+  eligible question is now scored **before** completeness is decided, on both paths (the shadow
+  path's duplicate exclusion had the same shape). A question outside the population has no
+  resolution to score against and is excluded on that ground alone. The shadow variant has no
+  test of its own: a binary shadow, the only kind the harness writes, is always scorable.
+- **B2: an unreadable packaged migration escaped as a traceback.** Reproduced: a
+  `PermissionError` from `ledger._load_migrations` reached both new commands raw. Pre-existing
+  in `ledger.py`, but both commands depend on it; fixed at the source, so every ledger reader
+  gains it. The packaged file name is named in the message (not content).
+- **B3: `exclusion_counts` raised a `KeyError` naming an unknown reason.** Reproduced; it now
+  applies `excluded_row`'s validation, and a property drives an unknown reason through both
+  entry points.
+- **Non-blocking:** numeric scoring provenance, the standing risk above.
+
+**Round 2 (`1499f69`): CHANGES REQUESTED. B1 and B3 closed; B2 partly open; one new finding.**
+Both reproduced against `1499f69` before the fix:
+
+- **B4 (new): the round-1 score cache could hand one arm the other's score.** The B1 fix cached
+  scores by `sample_id`, which is unique only within one store; `experiment report --store-b`
+  reads two. Reproduced: two stores, one sample each under the id `shared-id`, A at 0.25 and B
+  at 0.75 on a question resolving yes. B overwrote A, both rows read 0.75, and the difference
+  was 0 instead of +109.86. The cache is now keyed by `(side, sample_id)`. **This was a
+  regression introduced by a remediation**: a key that is unique in the scope where it was
+  minted is not unique in a scope that joins two. The test pins the exact difference.
+- **B2 (second half): a missing migrations subpackage.** `importlib.resources.files()` raises
+  `ModuleNotFoundError` for an installation without `whiskeyjack_bot/migrations`, and it
+  escaped the round-1 fix, which caught only `OSError`. `_load_migrations` now catches
+  `ImportError` too; the CLI test asserts exit 4 and the refusal.
+
+**Round 3 (`11fba04`): APPROVE, no blocking findings.** B1 to B4 closed. The one non-blocking
+observation is the standing risk on numeric scoring provenance (a converter or SDK change would
+rescore old numeric samples). The reviewer could not run pytest: the checkout's Python 3.11
+interpreter was unavailable in its sandbox, so it ran isolated probes under system Python with
+stand-ins for missing dependencies. The approval therefore rests on source inspection and those
+probes. The gates are this branch's own: `review-request.py` ran all four before each request and
+refuses to emit on a red gate. Approved is not the same as independently reproduced.

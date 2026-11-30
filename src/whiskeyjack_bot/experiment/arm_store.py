@@ -22,6 +22,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import Final, Literal, get_args
 
 from whiskeyjack_bot.experiment.errors import ExperimentError
+from whiskeyjack_bot.experiment.spec import ArmSpec, canonical_spec_json, parse_arm_spec
 from whiskeyjack_bot.forecast.record import (
     ForecastRecord,
     ForecastRecordError,
@@ -46,6 +48,8 @@ from whiskeyjack_bot.lifecycle import LifecycleError, transaction
 EXPERIMENT_STORE_SCHEMA_VERSION: Final = 1
 
 _SCHEMA_RESOURCE: Final = "store_schema_001.sql"
+
+_SHA256_TEXT: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 # Tables whose presence means the file is a ledger, not an experiment store.
 _LEDGER_TABLES: Final = frozenset({"schema_migrations", "forecast_records"})
@@ -205,6 +209,111 @@ def open_store(path: Path) -> sqlite3.Connection:
         conn.close()
         raise ExperimentError(f"cannot initialize or verify experiment store {path}") from None
     return conn
+
+
+def open_store_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing experiment store read-only, verifying its schema (M5-805).
+
+    Never creates the file and never sets a pragma: ``mode=ro`` refuses every write, so a report
+    over the store cannot change it. Refuses a missing file, a ledger, a store of another schema
+    version and a store whose recorded schema checksum differs from this build's -- the same
+    refusals :func:`open_store` makes, without its initialization.
+    """
+    try:
+        exists = path.is_file()
+    except OSError:
+        raise ExperimentError(f"cannot read experiment store path {path}") from None
+    if not exists:
+        raise ExperimentError(f"experiment store {path} does not exist")
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError):
+        raise ExperimentError(f"cannot open experiment store {path}") from None
+    try:
+        present = _tables(conn)
+        if present & _LEDGER_TABLES:
+            raise ExperimentError(f"{path} is a ledger, not an experiment store; refusing it")
+        if "experiment_schema" not in present:
+            raise ExperimentError(f"{path} is not an experiment store")
+        checksum = hashlib.sha256(_schema_sql()).hexdigest()
+        rows = conn.execute("SELECT version, checksum FROM experiment_schema").fetchall()
+        if [(row[0], row[1]) for row in rows] != [(EXPERIMENT_STORE_SCHEMA_VERSION, checksum)]:
+            raise ExperimentError(
+                f"experiment store {path} was written under another schema; refusing it"
+            )
+    except ExperimentError:
+        conn.close()
+        raise
+    except (sqlite3.Error, OSError):
+        conn.close()
+        raise ExperimentError(f"{path} is not a readable experiment store") from None
+    return conn
+
+
+@dataclass(frozen=True)
+class StoredArm:
+    """One ``arms`` row, read back and verified (M5-805)."""
+
+    arm_sha256: str
+    spec: ArmSpec
+    spec_json: str
+    settings_sha256: str
+    selection: tuple[str, ...]
+
+
+def _is_sha256(value: object) -> bool:
+    return type(value) is str and _SHA256_TEXT.fullmatch(value) is not None
+
+
+def read_arm(conn: sqlite3.Connection, arm_sha256: str) -> StoredArm:
+    """The stored arm named by ``arm_sha256``, with every digest it carries recomputed.
+
+    The spec must hash to the arm's identity, re-validate, and be in canonical form; the frozen
+    selection must match its digest. A report needs the spec for one fact the sample rows cannot
+    give, ``samples``: a sample that was never bought writes no row, so completeness is judged
+    against the spec, not against the rows present.
+    """
+    if not _is_sha256(arm_sha256):
+        raise ExperimentError("an arm is named by 64 lowercase hexadecimal characters")
+    try:
+        row = conn.execute(
+            "SELECT spec_json, settings_sha256, selection_json, selection_sha256 FROM arms "
+            "WHERE arm_sha256 = ?",
+            (arm_sha256,),
+        ).fetchone()
+    except sqlite3.Error:
+        raise ExperimentError("cannot read the experiment store") from None
+    if row is None:
+        raise ExperimentError("the experiment store holds no arm with that hash")
+    spec_json, settings, selection_json, selection_digest = row[0], row[1], row[2], row[3]
+    if type(spec_json) is not str or type(selection_json) is not str:
+        raise ExperimentError("a stored arm field is not text")
+    if not _is_sha256(settings) or not _is_sha256(selection_digest):
+        raise ExperimentError("a stored arm digest is not a sha256")
+    try:
+        if hashlib.sha256(spec_json.encode("ascii")).hexdigest() != arm_sha256:
+            raise ExperimentError("the stored arm's spec does not match its hash")
+        data = json.loads(spec_json)
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        raise ExperimentError("the stored arm's spec is not canonical JSON") from None
+    spec = parse_arm_spec(data)
+    if canonical_spec_json(spec) != spec_json:
+        raise ExperimentError("the stored arm's spec is not in canonical form")
+    try:
+        if sha256_text(selection_json) != selection_digest:
+            raise ExperimentError("the stored arm's frozen selection does not match its digest")
+        selection = json.loads(selection_json)
+    except (UnicodeEncodeError, ValueError, RecursionError):
+        raise ExperimentError("the stored arm's frozen selection is not valid JSON") from None
+    if type(selection) is not list or any(type(item) is not str for item in selection):
+        raise ExperimentError("the stored arm's frozen selection is not a list of record ids")
+    return StoredArm(
+        arm_sha256=arm_sha256,
+        spec=spec,
+        spec_json=spec_json,
+        settings_sha256=settings,
+        selection=tuple(selection),
+    )
 
 
 @contextmanager
