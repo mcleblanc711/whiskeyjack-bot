@@ -28,6 +28,7 @@ import math
 import random
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -46,6 +47,7 @@ from whiskeyjack_bot.report import (
     ReportError,
     ResolutionFact,
     ScoreFact,
+    SourceFacts,
     build_report,
     calibration_bin,
     classify,
@@ -185,10 +187,22 @@ def fact_lists(draw: st.DrawFn) -> list[RecordFacts]:
     return [draw(facts_for(f"rec-{index:02d}")) for index in range(count)]
 
 
+def _no_sources(rows: Sequence[AttributionRow]) -> list[SourceFacts]:
+    """No supplied documents for any record: these properties are about the axes (the sources
+    block has its own pass in ``test_report_sources_properties.py``)."""
+    return [SourceFacts(row.facts.record_id, (), "none", 0) for row in rows]
+
+
 def _render(facts: list[RecordFacts]) -> str:
     rows = classify(facts)
     return canonical_json(
-        build_report(rows, ledger_schema_version=17, records_sha256="f" * 64), "report"
+        build_report(
+            rows,
+            sources=_no_sources(rows),
+            ledger_schema_version=17,
+            records_sha256="f" * 64,
+        ),
+        "report",
     )
 
 
@@ -196,7 +210,9 @@ def _attempt(facts: list[RecordFacts]) -> tuple[tuple[AttributionRow, ...], dict
     """Classify and build, or None on a ReportError; anything else propagates and fails."""
     try:
         rows = classify(facts)
-        return rows, build_report(rows, ledger_schema_version=17, records_sha256="f" * 64)
+        return rows, build_report(
+            rows, sources=_no_sources(rows), ledger_schema_version=17, records_sha256="f" * 64
+        )
     except ReportError:
         return None
 
