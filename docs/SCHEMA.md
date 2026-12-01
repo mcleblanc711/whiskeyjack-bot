@@ -41,7 +41,7 @@ and bumping one never bumps another.
 
 | Constant | Value | Defined at | What it versions |
 | --- | --- | --- | --- |
-| `LEDGER_SCHEMA_VERSION` | `20` | `ledger.py:LEDGER_SCHEMA_VERSION` | The ledger schema: the number of the last migration this build applies. `connect_readonly` refuses a ledger ahead of or behind it. |
+| `LEDGER_SCHEMA_VERSION` | `21` | `ledger.py:LEDGER_SCHEMA_VERSION` | The ledger schema: the number of the last migration this build applies. `connect_readonly` refuses a ledger ahead of or behind it. |
 | `RECORD_SCHEMA_VERSION` | `1.0.0` | `forecast/record.py:RECORD_SCHEMA_VERSION` | The shape of `forecast_records.record_json` (`ForecastRecord`). Records stamped `1.1.0` are also accepted by the validator. |
 | `RESPONSE_SCHEMA_VERSION` | `1.0.0` | `forecast/schema.py:RESPONSE_SCHEMA_VERSION` | The model's output contract (`record_json.forecast`), not the prompt's version. |
 | `OBSERVATION_SCHEMA_VERSION` | `1.0.0` | `resolution.py:OBSERVATION_SCHEMA_VERSION` | `resolution_events.resolution_snapshot_json` (`ResolutionObservation`). |
@@ -100,6 +100,37 @@ authorized.
 | `note` | TEXT | 001 | Optional free-text note. |
 | `created_at_utc` | TEXT | 001 | When the decision was recorded. |
 | `payload_sha256` | TEXT | 011 | Digest of the submission payload an approval authorized. Required on `approved`, forbidden on `rejected`; NULL on an approval means one written before 011, which authorizes no post (D34). |
+
+### `forecast_arms`
+
+**Introduced:** `021`. **Mutability:** append-only. One labelled, never-submittable forecast
+generated beside the forecast the worker submits (M1-614, D62), stored to be compared with it.
+Kept out of `forecast_records` for the reason `shadow_forecasts` is: every path that approves,
+reserves or posts starts from a `forecast_records` row, and 021 adds
+`forecast_records_refuse_arm_id` and `shadow_forecasts_refuse_arm_id` so an arm id can never
+become either. Written and read only by `forecast/arms.py:append_forecast_arm` and
+`forecast/arms.py:read_forecast_arms`, which imports nothing that approves, posts or calls a
+provider. A failed sample writes no row.
+
+| Column | Type | Since | Definition |
+| --- | --- | --- | --- |
+| `arm_id` | TEXT | 021 | Row identity; also the `record_id` inside `record_json`. Never a `forecast_records` or `shadow_forecasts` id. |
+| `paired_record_id` | TEXT | 021 | The forecast record this arm is paired with (same question and tournament): the submitted aggregate an `aggregation_member` belongs to, or the submitted forecast a `research_control` is compared with. |
+| `question_id` | INTEGER | 021 | The question forecast. |
+| `tournament_id` | TEXT | 021 | The tournament it was forecast for. |
+| `arm_label` | TEXT | 021 | Which arm, from the closed vocabulary `forecast/arms.py:ARM_LABELS` (checked by trigger): `aggregation_member` (M1-410, D60) or `research_control` (M1-372). |
+| `sample_index` | INTEGER | 021 | Which sample of the arm, 0-based. `(paired_record_id, arm_label, sample_index)` is UNIQUE. |
+| `research_packet_sha256` | TEXT | 021 | Digest of the packet the model was shown; the record stamps the same digest. |
+| `packet_schema_version` | TEXT | 021 | The packet digest rule used: `1.1.0` when the packet carries locale rows, else `1.0.0`. |
+| `retrieval_run_ids_json` | TEXT | 021 | The packet's runs, as a non-empty JSON array in packet order. |
+| `prompt_version` | TEXT | 021 | Version declared by the prompt the arm was generated under; equals the record's. |
+| `prompt_sha256` | TEXT | 021 | Digest of that prompt's bytes; equals the record's. |
+| `record_json` | TEXT | 021 | The forecast in the paired record's canonical record form (`forecast/record.py:canonical_record_json`), version 1 with no parent. |
+| `record_sha256` | TEXT | 021 | Digest of `record_json`, by the `forecast_sha256` rule; re-checked on every read. |
+| `raw_output_path` | TEXT | 021 | Path of the raw model-output artifact (forecast `ARTIFACT_SCHEMA_VERSION`); NULL if retention is off or the write failed. |
+| `cost_usd` | REAL | 021 | What the model call cost; NULL if unpriced, never negative. |
+| `model_invocations` | INTEGER | 021 | Billed model calls, the initial one plus any repair; at least 1. |
+| `created_at_utc` | TEXT | 021 | When the row was written. |
 
 ### `forecast_records`
 
@@ -305,7 +336,8 @@ shadow experiment arm (M1-359, D53 Phase 2): baseline plus local-source lens evi
 the lens-aware prompt, paired with the control forecast recorded in the same poll. Kept out of
 `forecast_records` so nothing that approves, reserves or posts can reach it: every such path
 starts from a `forecast_records` row, and 020 adds `forecast_records_refuse_shadow_id` so a
-shadow id can never become one. A failed or skipped shadow writes no row; the
+shadow id can never become one (and 021's `shadow_forecasts_refuse_arm_id` stops a
+`forecast_arms` id becoming a shadow). A failed or skipped shadow writes no row; the
 `shadow_forecast_checkpoint` journal event records it.
 
 | Column | Type | Since | Definition |
@@ -524,7 +556,7 @@ rather than clamped at zero. `spot_peer` is MiniBench's ranking score.
 (`export.py:export_ledger`). Opens the ledger read-only and reads every table in one
 snapshot; never mutates the `.db` or `-wal`.
 
-- **Files:** one `<table>.jsonl` or `<table>.parquet` per ledger table -- all seventeen tables
+- **Files:** one `<table>.jsonl` or `<table>.parquet` per ledger table -- all eighteen tables
   above, `schema_migrations` included -- plus `manifest.json`, written last. A directory
   without a manifest is not an export. Nothing is overwritten.
 - **Rows:** every column of every row, as `export.py:EXPORTED_TABLES` declares them, read
