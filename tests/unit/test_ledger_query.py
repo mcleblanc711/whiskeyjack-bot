@@ -110,7 +110,7 @@ def test_every_response_names_its_tool_and_the_ledger_schema(
     result = query.call(name, arguments)
     assert result["tool"] == name
     assert result["ledger_schema_version"] == LEDGER_SCHEMA_VERSION
-    assert result["query_schema_version"] == 1
+    assert result["query_schema_version"] == 2
     # Canonical JSON round trip: what a client receives parses back to the same object.
     text = json.dumps(result, ensure_ascii=True, sort_keys=True, allow_nan=False)
     assert json.loads(text) == result
@@ -516,8 +516,32 @@ def test_the_only_sql_selects_identifiers() -> None:
     assert sql == [
         "SELECT 1 FROM forecast_records WHERE record_id = ?",
         "SELECT record_id FROM forecast_records ORDER BY record_id",
-        "SELECT retrieval_run_id FROM research_documents WHERE document_id = ?",
     ]
+
+
+def test_the_shared_document_lookup_selects_only_the_run_of_an_id() -> None:
+    """The document lookup moved to `research.store` (M5-807), shared with the report: its one
+    statement still selects an identifier, and the facts come from the validating loaders."""
+    tree = ast.parse((ROOT / "src/whiskeyjack_bot/research/store.py").read_text(encoding="utf-8"))
+    (function,) = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "load_stored_documents"
+    )
+    sql = [
+        node.value
+        for node in ast.walk(function)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ]
+    assert sql == ["SELECT retrieval_run_id FROM research_documents WHERE document_id = ?"]
+    called = {
+        node.func.id
+        for node in ast.walk(function)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert {"load_run", "load_documents"} <= called
 
 
 # --- what the query layer can reach --------------------------------------------------------

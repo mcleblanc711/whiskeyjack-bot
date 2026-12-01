@@ -60,6 +60,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -971,6 +972,77 @@ def load_documents(conn: sqlite3.Connection, retrieval_run_id: str) -> tuple[Res
     return tuple(
         _document_from_row(dict(zip(_DOCUMENT_COLUMNS, tuple(row), strict=True))) for row in rows
     )
+
+
+@dataclass(frozen=True)
+class StoredDocument:
+    """A stored document read back through its run's loaders, with the run's provider."""
+
+    document: ResearchDocument
+    provider: str
+
+
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+def canonical_sha256(value: object) -> str | None:
+    """A sha256 hex digest in its canonical lowercase form, or None if ``value`` is not one.
+
+    A stored document's ``content_sha256`` is lowercase by its model's pattern, but the
+    forecast record's ``RecordedSource.content_sha256`` is only length-checked, so a writer
+    may record the same digest in upper case (M5-807 review round 1). Hex is
+    case-insensitive: comparing or counting digests goes through this, so ``ABC...`` and
+    ``abc...`` are one digest everywhere -- the report and the query tools alike.
+    """
+    if type(value) is not str or len(value) != 64:
+        return None
+    lowered = value.lower()
+    if not set(lowered) <= _HEX_DIGITS:
+        return None
+    return lowered
+
+
+def load_stored_documents(
+    conn: sqlite3.Connection, document_ids: Sequence[str]
+) -> dict[str, StoredDocument]:
+    """Each named document the store holds, keyed by ``document_id`` (M5-807, M5-809).
+
+    The one lookup from a forecast's recorded ``document_id`` to a stored document and its
+    provider, shared by the ledger query tools and the attribution report so the two cannot
+    disagree about which provider a document came from. The SQL is identifier-only (which
+    run holds the id); the document and the provider are then read through
+    :func:`load_run` and :func:`load_documents`, which re-validate every row.
+
+    An id the store does not hold is **absent** from the result, never an error: a forecast
+    may cite a document that was never persisted (``RecordedSource.document_id`` is nullable
+    for that reason), and the caller decides what absence means. An id that could not be an
+    identifier at all (blank, NUL-bearing, a lone surrogate) cannot name a stored row either,
+    so it is absent too, rather than reaching SQLite's raw ``UnicodeEncodeError``.
+    """
+    runs: dict[str, None] = {}
+    for document_id in document_ids:
+        try:
+            _require_identifier(document_id, "document_id")
+            _require_storable_text(document_id, "document_id")
+        except StoreError:
+            continue
+        row = _fetch_one(
+            conn,
+            "SELECT retrieval_run_id FROM research_documents WHERE document_id = ?",
+            (document_id,),
+        )
+        if row is None:
+            continue
+        if type(row[0]) is not str:
+            raise StoreError("a stored retrieval_run_id is not text (detail withheld)")
+        runs[row[0]] = None
+    found: dict[str, StoredDocument] = {}
+    for run_id in runs:
+        provider = str(load_run(conn, run_id).provider)
+        for document in load_documents(conn, run_id):
+            if document.document_id is not None:
+                found[document.document_id] = StoredDocument(document, provider)
+    return found
 
 
 def load_locales(conn: sqlite3.Connection, retrieval_run_id: str) -> tuple[DocumentLocale, ...]:

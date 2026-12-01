@@ -407,7 +407,7 @@ def test_the_report_binds_itself_to_the_records_file_and_the_manifest_to_both(
     report = (generated / REPORT_FILENAME).read_bytes()
     manifest = json.loads((generated / MANIFEST_FILENAME).read_text("utf-8"))
     assert _report(generated)["records_sha256"] == hashlib.sha256(records).hexdigest()
-    assert manifest["report_schema_version"] == REPORT_SCHEMA_VERSION == 1
+    assert manifest["report_schema_version"] == REPORT_SCHEMA_VERSION == 2
     assert manifest["ledger_schema_version"] == ledger_module.LEDGER_SCHEMA_VERSION
     assert manifest["generated_at_utc"] == "2026-09-24T05:00:00Z"
     assert manifest["files"] == [
