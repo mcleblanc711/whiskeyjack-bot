@@ -18006,3 +18006,15 @@ blank and record's-run conditions. Script: `~/wj-prompts/wave27/m1-614-drafts/mu
 has the same out-of-range `question_id` → raw `OverflowError` path, at the chain-head lookup. It
 exists on master and this branch does not touch it, so it is a backlog candidate (offered to the
 owner), not part of M1-614.
+
+**Round 2 — APPROVE on `30d78a2`** (`--previous-reviewed 130831b`). B1–B4 are all closed, the
+reviewer confirming B3 and B4 with its own SQLite probes, and there are no new blockers. The
+runner accepted the response as-is. Two non-blocking items, both filed as backlog rows after
+the merge (owner, 2026-12-01) rather than fixed on the approved tree:
+
+- 021's run-id clause uses SQL `trim()`, which strips only spaces, so a tab-only run id passes a
+  *direct SQL* insert. The writer and reader both refuse it (`str.strip()`), so the writer cannot
+  produce one. Exact agreement with Python's Unicode whitespace is not expressible in SQLite's
+  `trim`, so the row's acceptance criterion is "the same rule as the reader" for ASCII whitespace
+  at least.
+- `append_forecast_version`'s out-of-range `question_id` (from round 1).
