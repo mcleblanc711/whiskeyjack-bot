@@ -434,7 +434,21 @@ def _broken(conn: sqlite3.Connection, values: dict[str, Any], clause: str) -> di
         "packet_mismatch": {"research_packet_sha256": "d" * 64},
         "prompt_sha_mismatch": {"model_settings__prompt_sha256": "e" * 64},
         "prompt_version_mismatch": {"model_settings__prompt_version": "9.9.9"},
+        "record_version_two": {"forecast_version": 2},
+        "record_has_parent": {"parent_record_id": PAIRED_ID},
     }
+    if clause == "record_parent_absent":
+        # A missing key extracts as NULL like a JSON null does; only json_type tells them apart.
+        document = json.loads(values["record_json"])
+        del document["parent_record_id"]
+        return dict(values, record_json=json.dumps(document))
+    runs: dict[str, str] = {
+        "runs_not_text": '["run-arm", 1]',
+        "runs_blank": '["run-arm", " "]',
+        "runs_without_records_run": '["another-run"]',
+    }
+    if clause in runs:
+        return dict(values, retrieval_run_ids_json=runs[clause])
     return _with_record(values, **in_record[clause])
 
 
@@ -462,6 +476,14 @@ CLAUSES = [
     "packet_mismatch",
     "prompt_sha_mismatch",
     "prompt_version_mismatch",
+    # Review round 1: 021 accepted an arm claiming a chain, and a run list that contradicted
+    # the record, both of which the reader refuses.
+    "record_version_two",
+    "record_has_parent",
+    "record_parent_absent",
+    "runs_not_text",
+    "runs_blank",
+    "runs_without_records_run",
 ]
 
 
@@ -531,8 +553,30 @@ def _refusals() -> list[tuple[str, dict[str, Any]]]:
         ),
         ("record_other_tournament", {"record": record("arm-x", tournament_id="other")}),
         ("paired_missing", {"paired_record_id": "no-such-record"}),
+        # Review round 1: the record model admits these, and the writer used to commit a row its
+        # own reader refused (a blank prompt version) or escape a raw OverflowError (a question
+        # id outside SQLite's INTEGER range, on both sides).
+        ("record_prompt_version_blank", {"record": record("arm-x", prompt_version=" ")}),
+        (
+            "question_past_sqlite_integer",
+            {
+                "record": record("arm-x", packet_=packet(2**63), question_id=2**63),
+                "packet": packet(2**63),
+            },
+        ),
+        (
+            "question_below_sqlite_integer",
+            {
+                "record": record("arm-x", packet_=packet(-(2**63) - 1), question_id=-(2**63) - 1),
+                "packet": packet(-(2**63) - 1),
+            },
+        ),
     ]
 
+
+_WOULD_NOT_READ_BACK = (
+    "the arm row would not read back: a value is outside what the ledger verifies"
+)
 
 _NAMED = {
     "paired_lone_surrogate": "paired_record_id must be a non-blank identifier",
@@ -546,6 +590,9 @@ _NAMED = {
     "record_in_a_chain": "an arm's record is version 1 with no parent: it is in no chain",
     "paired_self": "an arm cannot be paired with itself",
     "paired_missing": "the forecast arm row was refused by the ledger",
+    "record_prompt_version_blank": _WOULD_NOT_READ_BACK,
+    "question_past_sqlite_integer": _WOULD_NOT_READ_BACK,
+    "question_below_sqlite_integer": _WOULD_NOT_READ_BACK,
 }
 
 
@@ -586,6 +633,38 @@ def test_the_reader_refuses_a_row_whose_hash_does_not_match(
     with pytest.raises(ForecastArmError) as caught:
         _stored(tampered)
     assert str(caught.value) == "a stored forecast arm could not be read back"
+
+
+def test_the_reader_refuses_an_arm_that_claims_a_chain(
+    written: tuple[sqlite3.Connection, str],
+) -> None:
+    """Review round 1: the reader returned a chained arm as verified. The row is built past
+    021's trigger (which now refuses it too), so only the reader's own rule is under test.
+    The record model ties the two fields together (version 1 has no parent, every later
+    version has one), so a version-2 record with a parent is the only chain it admits."""
+    conn, arm_id = written
+    columns = _columns(conn, "forecast_arms")
+    (row,) = conn.execute(f"SELECT {', '.join(columns)} FROM forecast_arms").fetchall()
+    chained = record(arm_id, forecast_version=2, parent_record_id=PAIRED_ID)
+    index = columns.index("record_json")
+    tampered = (
+        *row[:index],
+        canonical_record_json(chained),
+        record_sha256(chained),
+        *row[index + 2 :],
+    )
+    assert columns[index + 1] == "record_sha256"
+    with pytest.raises(ForecastArmError) as caught:
+        _stored(tampered)
+    assert str(caught.value) == "a stored forecast arm could not be read back"
+    unchained = record(arm_id)  # positive control: the same row with its own record reads back
+    control = (
+        *row[:index],
+        canonical_record_json(unchained),
+        record_sha256(unchained),
+        *row[index + 2 :],
+    )
+    assert isinstance(_stored(control), StoredForecastArm)
 
 
 # --- AC5: a ledger built at 020 upgrades with its rows untouched -----------------------------

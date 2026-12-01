@@ -105,10 +105,28 @@ BEGIN
           IS NOT NEW.prompt_sha256
        OR json_extract(NEW.record_json, '$.model_settings.prompt_version')
           IS NOT NEW.prompt_version;
+    -- An arm is in no chain (the writer refuses one too): a stored arm must not claim lineage.
+    -- json_type, not json_extract, for the parent: a missing key and a JSON null both extract
+    -- as SQL NULL, and only the JSON null is the record's canonical "no parent".
+    SELECT RAISE(ABORT, 'forecast_arms: an arm''s record must be version 1 with no parent')
+    WHERE json_extract(NEW.record_json, '$.forecast_version') IS NOT 1
+       OR json_type(NEW.record_json, '$.parent_record_id') IS NOT 'null';
     SELECT RAISE(ABORT, 'forecast_arms: retrieval_run_ids_json must be a non-empty JSON array')
     WHERE NOT json_valid(NEW.retrieval_run_ids_json)
        OR json_type(NEW.retrieval_run_ids_json) IS NOT 'array'
        OR json_array_length(NEW.retrieval_run_ids_json) = 0;
+    -- A separate statement so json_each only ever sees a valid array: the clause above has
+    -- already aborted on anything else. Every run id is text, and the record's own run is one of
+    -- them, as the reader requires.
+    SELECT RAISE(ABORT, 'forecast_arms: retrieval_run_ids_json must be text run ids including the record''s run')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.retrieval_run_ids_json)
+        WHERE type IS NOT 'text' OR trim(value) = ''
+    )
+       OR NOT EXISTS (
+        SELECT 1 FROM json_each(NEW.retrieval_run_ids_json)
+        WHERE type = 'text' AND value = json_extract(NEW.record_json, '$.retrieval_run_id')
+    );
     SELECT RAISE(ABORT, 'forecast_arms: model_invocations must be at least 1')
     WHERE typeof(NEW.model_invocations) <> 'integer' OR NEW.model_invocations < 1;
     SELECT RAISE(ABORT, 'forecast_arms: cost_usd must be NULL or a non-negative number')

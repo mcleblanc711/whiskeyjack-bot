@@ -22,6 +22,12 @@ imports ``forecast.generate``, which loads the provider SDKs into any importer (
 module imports nothing that approves, posts or calls a provider, and
 ``tests/unit/test_forecast_arms.py`` measures that out of process.
 
+**The writer cannot commit a row its own reader refuses.** Before the INSERT, the row it built
+is passed through :func:`_stored`, the reader's verification, so whatever the argument checks
+did not anticipate (a blank ``prompt_version`` the record model admits, a ``question_id``
+outside SQLite's INTEGER range) is refused with no row written. Review round 1 found two such
+gaps; this closes the class rather than the two cases.
+
 Errors: one type, :class:`ForecastArmError`, with constant messages. No message echoes a
 record, an id, a path or any stored value, and every wrap is ``from None``.
 """
@@ -58,9 +64,10 @@ ARM_LABELS: tuple[ArmLabel, ...] = get_args(ArmLabel)
 
 _PACKET_SCHEMA_VERSIONS = (PACKET_SCHEMA_VERSION, PACKET_LOCALES_SCHEMA_VERSION)
 
-# The largest INTEGER SQLite stores. Not a policy cap: past it sqlite3 raises a raw
+# The INTEGER range SQLite stores. Not a policy cap: outside it sqlite3 raises a raw
 # ``OverflowError`` from ``execute`` (not a ``sqlite3.Error``), which the property pass found.
 # Checked rather than caught, so the refusal says which argument is wrong.
+_SQLITE_INTEGER_MIN = -(2**63)
 _SQLITE_INTEGER_MAX = 2**63 - 1
 
 _COLUMNS = (
@@ -157,7 +164,10 @@ def append_forecast_arm(
         raise ForecastArmError("the ledger connection is not a sqlite3 connection")
     if not isinstance(record, ForecastRecord):
         raise ForecastArmError("the arm's forecast is not a forecast record")
-    if record.forecast_version != 1 or record.parent_record_id is not None:
+    # One condition, not two: the record model already ties the parent to the version (version
+    # 1 has none, every later version names one), so "or parent is not None" could never refuse
+    # a record this one admits, and as a second half it would survive its own removal.
+    if record.forecast_version != 1:
         raise ForecastArmError("an arm's record is version 1 with no parent: it is in no chain")
     if not _non_blank(paired_record_id):
         raise ForecastArmError("paired_record_id must be a non-blank identifier")
@@ -191,31 +201,36 @@ def append_forecast_arm(
     if record.retrieval_run_id not in run_ids:
         raise ForecastArmError("the arm's record names a retrieval run its packet does not carry")
     try:
-        record_json = canonical_record_json(record)
-        digest_of_record = record_sha256(record)
+        row = (
+            record.record_id,
+            paired_record_id,
+            record.question_id,
+            record.tournament_id,
+            arm_label,
+            sample_index,
+            record.research_packet_sha256,
+            PACKET_LOCALES_SCHEMA_VERSION if packet.locales else PACKET_SCHEMA_VERSION,
+            json.dumps(list(run_ids)),
+            record.model_settings.prompt_version,
+            record.model_settings.prompt_sha256,
+            canonical_record_json(record),
+            record_sha256(record),
+            raw_output_path,
+            cost_usd,
+            model_invocations,
+            datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            _stored(row)
+        except ForecastArmError:
+            raise ForecastArmError(
+                "the arm row would not read back: a value is outside what the ledger verifies"
+            ) from None
         with transaction(conn):
             conn.execute(
                 f"INSERT INTO forecast_arms ({', '.join(_COLUMNS)}) "
                 f"VALUES ({', '.join('?' for _ in _COLUMNS)})",
-                (
-                    record.record_id,
-                    paired_record_id,
-                    record.question_id,
-                    record.tournament_id,
-                    arm_label,
-                    sample_index,
-                    record.research_packet_sha256,
-                    PACKET_LOCALES_SCHEMA_VERSION if packet.locales else PACKET_SCHEMA_VERSION,
-                    json.dumps(list(run_ids)),
-                    record.model_settings.prompt_version,
-                    record.model_settings.prompt_sha256,
-                    record_json,
-                    digest_of_record,
-                    raw_output_path,
-                    cost_usd,
-                    model_invocations,
-                    datetime.now(timezone.utc).isoformat(),
-                ),
+                row,
             )
     except (sqlite3.Error, ForecastRecordError, LifecycleError):
         raise ForecastArmError("the forecast arm row was refused by the ledger") from None
@@ -267,14 +282,16 @@ def _stored(row: tuple[Any, ...]) -> StoredForecastArm:
     The same discipline as ``forecast/shadow.py:_stored`` and
     ``forecast/store.py:read_forecast_record``: a value read back out of the ledger is
     untrusted, so the stored ``record_sha256`` is recomputed from ``record_json``, and the
-    record must name this row -- its id, question, tournament, packet and prompt.
+    record must name this row -- its id, question, tournament, packet and prompt -- and be
+    version 1 with no parent. The writer runs every row it builds through this before the
+    INSERT, so anything refused here is refused there too.
     """
     try:
         if type(row) is not tuple or len(row) != len(_COLUMNS):
             raise ValueError
         if any(not _non_blank(row[index]) for index in _TEXT_COLUMNS):
             raise ValueError
-        if type(row[2]) is not int:
+        if type(row[2]) is not int or not _SQLITE_INTEGER_MIN <= row[2] <= _SQLITE_INTEGER_MAX:
             raise ValueError
         if row[4] not in ARM_LABELS:
             raise ValueError
@@ -304,6 +321,9 @@ def _stored(row: tuple[Any, ...]) -> StoredForecastArm:
             or record.model_settings.prompt_version != row[9]
             or record.model_settings.prompt_sha256 != row[10]
             or record.retrieval_run_id not in runs
+            # An arm is in no chain: the writer and 021's trigger refuse one that claims to be.
+            # The version alone decides it; the record model ties the parent to the version.
+            or record.forecast_version != 1
         ):
             raise ValueError
     except (ValueError, TypeError, RecursionError, ForecastRecordError):

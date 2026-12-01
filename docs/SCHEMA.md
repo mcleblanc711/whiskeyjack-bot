@@ -122,10 +122,10 @@ provider. A failed sample writes no row.
 | `sample_index` | INTEGER | 021 | Which sample of the arm, 0-based. `(paired_record_id, arm_label, sample_index)` is UNIQUE. |
 | `research_packet_sha256` | TEXT | 021 | Digest of the packet the model was shown; the record stamps the same digest. |
 | `packet_schema_version` | TEXT | 021 | The packet digest rule used: `1.1.0` when the packet carries locale rows, else `1.0.0`. |
-| `retrieval_run_ids_json` | TEXT | 021 | The packet's runs, as a non-empty JSON array in packet order. |
+| `retrieval_run_ids_json` | TEXT | 021 | The packet's runs, as a non-empty JSON array of text run ids in packet order, one of which is the record's `retrieval_run_id` (checked by trigger). |
 | `prompt_version` | TEXT | 021 | Version declared by the prompt the arm was generated under; equals the record's. |
 | `prompt_sha256` | TEXT | 021 | Digest of that prompt's bytes; equals the record's. |
-| `record_json` | TEXT | 021 | The forecast in the paired record's canonical record form (`forecast/record.py:canonical_record_json`), version 1 with no parent. |
+| `record_json` | TEXT | 021 | The forecast in the paired record's canonical record form (`forecast/record.py:canonical_record_json`), version 1 with no parent (checked by trigger and by the reader). |
 | `record_sha256` | TEXT | 021 | Digest of `record_json`, by the `forecast_sha256` rule; re-checked on every read. |
 | `raw_output_path` | TEXT | 021 | Path of the raw model-output artifact (forecast `ARTIFACT_SCHEMA_VERSION`); NULL if retention is off or the write failed. |
 | `cost_usd` | REAL | 021 | What the model call cost; NULL if unpriced, never negative. |

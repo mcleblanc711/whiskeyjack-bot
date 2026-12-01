@@ -120,6 +120,7 @@ _BAD_RECORDS: list[Any] = [
     record("arm-prop", packet_=_SHOWN, forecast_version=2, parent_record_id=PAIRED_ID),  # chain
     record("arm-prop", packet_=_SHOWN, tournament_id="other-tournament"),  # pairing (ledger)
     record("arm-prop", question_id=QUESTION_ID + 1),  # other question (packet differs)
+    record("arm-prop", packet_=_SHOWN, prompt_version=" "),  # the reader refuses (review r1)
     record(PAIRED_ID, packet_=_SHOWN),  # an arm id that is a forecast record
     {"record_id": "arm-prop"},
     "arm-prop",
@@ -201,7 +202,9 @@ def test_the_writer_strategy_reaches_every_refusal_and_writes(conn: sqlite3.Conn
     outcomes: Counter[str] = Counter()
     by_field: Counter[tuple[str, bool]] = Counter()
 
-    @settings(max_examples=600, database=None, derandomize=True, deadline=None)
+    # 1500, not 600: with ten bad records the record field gets about seven draws each at 600,
+    # and adding the tenth (review round 1) left one at zero. The test takes about a second.
+    @settings(max_examples=1500, database=None, derandomize=True, deadline=None)
     @given(_calls())
     def draw(case: tuple[str, dict[str, Any]]) -> None:
         field, call = case
@@ -278,9 +281,17 @@ _NEAR: dict[int, list[Any]] = {
 }
 
 
+# Review round 1: an arm claiming a chain, with its own matching hash, so that only the reader's
+# no-chain rule can refuse it. The one draw that replaces two columns (record and its hash).
+_CHAINED = record("arm-row", forecast_version=2, parent_record_id=PAIRED_ID)
+_CHAINED_JSON = canonical_record_json(_CHAINED)
+
+
 @st.composite
 def _rows(draw: st.DrawFn, base: tuple[Any, ...]) -> tuple[int, tuple[Any, ...]]:
     column = _pick(draw, list(range(len(base))))
+    if column == 11 and _pick(draw, [0, 1, 2]) == 0:
+        return column, (*base[:11], _CHAINED_JSON, record_sha256(_CHAINED), *base[13:])
     if column == 11 and _pick(draw, [True, False]):
         # The stored record, re-serialized: same content, not canonical text.
         value: Any = json.dumps(json.loads(base[11]), indent=1)
@@ -304,6 +315,7 @@ def _assert_a_valid_row(arm: StoredForecastArm) -> None:
     assert arm.cost_usd is None or (type(arm.cost_usd) is float and 0 <= arm.cost_usd < math.inf)
     assert arm.packet_schema_version in ("1.0.0", "1.1.0")
     assert arm.retrieval_run_ids and record.retrieval_run_id in arm.retrieval_run_ids
+    assert record.forecast_version == 1 and record.parent_record_id is None
     assert (record.record_id, record.question_id, record.tournament_id) == (
         arm.arm_id,
         arm.question_id,
@@ -342,15 +354,21 @@ def test_the_reader_strategy_reaches_both_outcomes_on_every_column(
     stored_row: tuple[Any, ...],
 ) -> None:
     hits: Counter[tuple[int, bool]] = Counter()
+    chained = Counter[bool]()
     assert isinstance(_read(stored_row), StoredForecastArm)
 
     @settings(max_examples=800, database=None, derandomize=True, deadline=None)
     @given(st.data())
     def draw(data: st.DataObject) -> None:
         column, row = data.draw(_rows(stored_row))
-        hits[(column, isinstance(_read(row), StoredForecastArm))] += 1
+        accepted = isinstance(_read(row), StoredForecastArm)
+        hits[(column, accepted)] += 1
+        if row[11] == _CHAINED_JSON:
+            chained[accepted] += 1
 
     draw()
+    # The chained record is drawn, hash and all, and refused only by the no-chain rule.
+    assert chained[False] >= 5 and chained[True] == 0, chained
     for column in range(len(stored_row)):
         assert hits[(column, False)] >= 5, (column, hits)
     # Columns a different valid row can differ in, without touching the record.

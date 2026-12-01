@@ -17831,7 +17831,8 @@ is derived from the packet as `forecast/shadow.py` derives it.
 
 An arm is not in a forecast chain. The writer refuses a record with `forecast_version != 1` (the
 record model already refuses a version-1 record with a parent). `forecast/shadow.py` builds its
-records the same way.
+records the same way. Since review round 1, 021's trigger and the reader enforce it as well (see
+§ Review).
 
 ### Decision — the reader orders by the unique key, not by the clock
 
@@ -17840,7 +17841,8 @@ property of the stored rows. `shadow.py` orders by `created_at_utc, shadow_forec
 depends on the writer's clock. The reader re-derives everything the way `shadow.py:_stored` does:
 every column is typed, the label must be in the vocabulary, the packet version must be one of the
 two known ones, `record_sha256` is recomputed from `record_json`, and the record must name the row
-(id, question, tournament, packet digest, prompt version and sha256, and a run in the row's runs).
+(id, question, tournament, packet digest, prompt version and sha256, and a run in the row's runs),
+and, since review round 1, the record must be version 1.
 
 ### Deviation — none from the acceptance criteria
 
@@ -17921,3 +17923,86 @@ Mutation, with `PYTHONDONTWRITEBYTECODE=1` and `__pycache__` cleared per mutant:
 killed. Each AC2 direction (4), the label, sample-index, pairing and prompt-version clauses,
 UNIQUE, `_no_update`, the writer's packet-digest, encodability, integer-bound, chain and
 run-in-packet checks, and the reader's hash, label, packet-version and record-names-row checks.
+
+### Review
+
+**Round 1 — CHANGES REQUESTED on `130831b`, four blocking findings, all four reproduced by
+execution at that commit before any fix** (`~/wj-prompts/wave27/m1-614-drafts/repro_r1.py`).
+
+Two process notes, so the record of the round is complete:
+
+- **The first two attempts never produced a review.** Both were stopped mid-turn by OpenAI's "flagged
+  for possible cybersecurity risk" refusal, after 34 and 38 reviewer commands. The refusal carries
+  no category and no request id. The request itself was accepted both times, so the classifier was
+  judging the accumulated conversation: the reviewer's own sqlite probe scripts, plus test files
+  full of `HOSTILE_TEXT`, lone surrogates and `OverflowError`. On the owner's instruction, only the
+  author sections were reworded in neutral terms ("malformed value", "error-type coverage", no
+  fuzzing framing), and they now open with a one-paragraph **Context** line saying this is a
+  data-integrity review of a schema migration with no network surface. The generated CLAUDE.md
+  text and the diff were not touched. The third attempt ran to completion. A flagged attempt
+  consumes no round.
+- **The accepted response was copied from the runner's candidate by hand, owner-approved.**
+  `review-runner.py` rejected it as "missing or mismatched reviewed commit" because the first
+  line ended in two spaces (a markdown hard break). With that line's trailing whitespace stripped,
+  every other acceptance check passes (verdict, no refusal, sandbox, completed turn, brief
+  inspected), and that one strip is the only change from the candidate. Making the runner
+  tolerate trailing whitespace on that line is a workflow change, so it lands between waves as its
+  own chore, not on this branch.
+
+**B1 — `question_id` outside SQLite's INTEGER range escaped as a raw `OverflowError`.** The
+record and packet models both admit the integer and agree on it, so none of the argument checks
+saw it, and `execute` raised while binding. **B2 — the writer committed a row its own reader
+refused.** The record model admits `prompt_version=" "` (`min_length=1`), the writer projected
+it, the trigger matched it against the JSON, and the reader's `_non_blank` refused it, so that
+arm could never be read back.
+
+*Fix, for the class rather than the two cases:* before the INSERT, the writer passes the row it
+built through `_stored`, the reader's own verification, and refuses with a constant message ("the
+arm row would not read back…") if it fails. `_stored` gained the signed INTEGER range check on
+`question_id`, the one integer no argument check bounds (`sample_index` and `model_invocations`
+are already bounded by their explicit checks, and a reader-side bound on those would be a mutant
+nothing can kill). So *writer-accepts ⊆ reader-accepts* now holds by construction, not by keeping
+two lists of checks in step. The explicit argument checks stay first, so each refusal still names
+its argument, and their unit cases assert the specific message. Unit cases: blank prompt version,
+and `question_id` of 2^63 and −2^63−1 (record and packet agreeing), each leaving no row.
+
+**B3 — 021 accepted a run list that contradicted the record.** The trigger checked only "non-empty
+JSON array". *Fix:* a new statement, placed after the array check so that `json_each` only ever
+sees a valid array, refuses a non-text or blank element, and refuses a list without the record's
+`retrieval_run_id`. The export seed's arm row was one such row (its JSON omitted the run, the
+version and the parent), so it now carries all nine fields the trigger reads. The rest of a
+record's shape stays the reader's check: SQLite cannot recompute `record_sha256`, and 020 draws
+the same line.
+
+**B4 — the reader returned a chained arm as verified.** A raw insert of a version-2 record with
+its matching hash passed both the trigger and the reader. *Fix:* the trigger refuses
+`forecast_version IS NOT 1`, and a parent whose `json_type` is not `'null'` (`json_type`, because
+a missing key and a JSON null both *extract* as NULL; the clause table has a missing-key row for
+this). The reader refuses `forecast_version != 1`. That is one condition, not two: the record
+model ties the parent to the version (version 1 has none, every later version has one), so a
+second `or parent is not None` could never refuse anything the first admits, and as half of a
+two-part guard it would survive its own removal. The writer's pre-existing pair was reduced to
+the same single condition, for the same reason. The reader property's independent restatement
+gained "version 1, no parent", and `_rows` draws a chained record *with its own matching hash*
+(the one draw that replaces two columns), so only the no-chain rule can refuse it. The reach test
+requires that draw to appear and never be accepted.
+
+**Clause table:** 23 → 29 rows (version two, has parent, parent key absent, a non-text run, a
+blank run, and runs without the record's run), each against an accepted twin.
+
+**Writer reach test, 600 → 1500 derandomized examples.** Adding the tenth bad record moved the
+derandomized draw so that "run not in packet" was drawn zero times. That is the strategy's
+coverage, not the code (calling the writer with that record directly gives the named refusal).
+At about seven draws per bad record, 600 had no margin. At 1500 the fewest hits on any reachable
+refusal is 17 (minimum 3), and the test takes 2.1 s.
+
+**Mutation (round-1 changes), `PYTHONDONTWRITEBYTECODE=1`, `__pycache__` cleared per mutant:
+11 of 11 killed.** The mutants: writer pre-check removed; reader `question_id` lower and upper
+bounds; reader chain rule; writer chain rule; trigger version clause; trigger parent clause;
+parent checked by `json_extract IS NOT NULL` instead of `json_type`; and the run-list non-text,
+blank and record's-run conditions. Script: `~/wj-prompts/wave27/m1-614-drafts/mutate_r1.py`.
+
+**Non-blocking, not fixed here:** the reviewer notes that `forecast/store.py:append_forecast_version`
+has the same out-of-range `question_id` → raw `OverflowError` path, at the chain-head lookup. It
+exists on master and this branch does not touch it, so it is a backlog candidate (offered to the
+owner), not part of M1-614.

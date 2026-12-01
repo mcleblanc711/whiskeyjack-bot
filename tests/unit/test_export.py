@@ -197,8 +197,9 @@ def _seed_every_table(conn: sqlite3.Connection) -> None:
             TS,
         ),
     )
-    # 021 (M1-614): a forecast arm, paired with `rec-1`. The validation trigger reads these six
-    # record fields, so the JSON carries them.
+    # 021 (M1-614): a forecast arm, paired with `rec-1`. The validation trigger reads these nine
+    # record fields (identity, pairing, prompt, the run it cites, and "no chain"), so the JSON
+    # carries them. The rest of the record's shape is the verified reader's check, not SQL's.
     conn.execute(
         "INSERT INTO forecast_arms (arm_id, paired_record_id, question_id, tournament_id, "
         "arm_label, sample_index, research_packet_sha256, packet_schema_version, "
@@ -214,6 +215,9 @@ def _seed_every_table(conn: sqlite3.Connection) -> None:
                     "record_id": "arm-1",
                     "question_id": 100,
                     "tournament_id": "minibench",
+                    "forecast_version": 1,
+                    "parent_record_id": None,
+                    "retrieval_run_id": "run-1",
                     "research_packet_sha256": SHA,
                     "model_settings": {"prompt_sha256": SHA, "prompt_version": "1.0.0"},
                 }
