@@ -80,7 +80,26 @@ class PosterContractError(Exception):
 
     Same hygiene rule as the rest of the package: the message names only this module's own
     expectations about the dependency, never a value.
+
+    Also raised by :meth:`SingleAttemptPoster._json_request` for any failed request, and
+    there it carries two value-free attributes (M1-374): ``cause_type``, the class name of
+    the exception it replaced, and ``http_status``, the response's status code when that
+    exception was an HTTP status error. A class name is code, not content, and a status
+    code is the one number of a response that says nothing about its body. Before these,
+    every failed comment POST on live read as the same constant -- record ``01a22db5`` on
+    question 47094 failed on 2026-11-30 and nothing in the ledger or the log says how.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause_type: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cause_type = cause_type
+        self.http_status = http_status
 
 
 # The undecorated function `@retry_with_exponential_backoff()` wrapped. `functools.wraps`
@@ -230,9 +249,17 @@ class SingleAttemptPoster:
                 )
                 response.raise_for_status()
                 return response.json()
-        except Exception:
+        except Exception as exc:
+            # M1-374: the cause's class name and, for a status error, the status code --
+            # never its text, which can carry the response body or the request URL.
+            status: int | None = None
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                status = code if type(code) is int else None
             raise PosterContractError(
-                "Metaculus request failed; outcome may be uncertain"
+                "Metaculus request failed; outcome may be uncertain",
+                cause_type=type(exc).__name__,
+                http_status=status,
             ) from None
 
     def create_private_comment(self, post_id: int, text: str) -> object:

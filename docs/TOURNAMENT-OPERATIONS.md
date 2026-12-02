@@ -134,6 +134,62 @@ automatic override for an uncertain write. Inspect Metaculus and retained eviden
 any separately reviewed repair. Group comments explicitly identify their subquestion.
 Storage failures stop the worker; ordinary question/provider failures are isolated.
 
+A failed comment POST is recorded when it happens (M1-374). `comment_post_failed` carries
+the exception's class name and, from the live poster, the class name of the failure it
+replaced and the HTTP status code when there was one. `comment_receipt_missing` records a
+response without an integer comment id as `not_object`, `no_id` or `id_not_int`. Neither
+carries the exception text, the response body or the comment.
+
+### Acknowledging a comment confirmed absent
+
+The one separately reviewed repair that exists (M1-374) covers a single case: the forecast is
+confirmed, the comment POST left a `comment_intent` with no `comment_receipt`, and an operator
+has **confirmed on Metaculus** that the comment does not exist. Without a repair, recovery
+refuses to re-post and the record fails every poll. The command is for **a confirmed absence
+only**. Do not use it while the outcome is merely uncertain. Inspect the post first, logged in
+as the bot account. The command never posts and never re-posts.
+
+```bash
+.venv/bin/whiskeyjack-bot tournament acknowledge-comment-absence --config config/tournament.yaml \
+  --record-id <record-uuid> --actor <your-name> --attest-no-comment \
+  --note "Inspected post <id> as the bot account on <date>; no comment carries the marker"
+```
+
+It refuses, writing nothing, unless all of the following hold:
+
+- `--attest-no-comment` is given. There is no default.
+- The record id is a canonical lowercase UUID.
+- `--actor` is 1-64 printable characters.
+- `--note` is 1-500 printable characters on one line.
+- No other worker holds the lock, so run it between polls.
+- The storage check passes.
+- The record has `forecast_confirmed`.
+- The record has exactly one `comment_intent`.
+- The record has no `comment_confirmed`, no `comment_receipt` and no earlier acknowledgement.
+- The bot account matches both the intent and the ledger's activation.
+
+Before writing, it re-lists the account's comments on the post. It refuses if any comment
+carries the record's marker, even one that fails the other match checks. It also refuses if
+the re-list fails or returns an unreadable shape, because an inconclusive read is not an
+absence.
+
+It does not require an enabled or in-window activation. It records an inspection and neither
+buys nor posts.
+
+It appends one `comment_absence_acknowledged` event, which records:
+
+- the actor and the time
+- the attestation, the marker, and the account and post ids
+- the note
+- a hash binding it to the exact intent
+- how many comments the re-list saw
+
+Nothing is edited or deleted. Afterwards:
+
+- The record leaves `unresolved` and is counted under `comment_absences_acknowledged` in
+  `tournament status`.
+- Recovery skips it with no network call, so the poll's exit code recovers.
+
 ## Consistent backup and restore
 
 Stop the timer and service before taking a backup. Use SQLite's backup API (or the sqlite3

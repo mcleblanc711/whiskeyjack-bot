@@ -531,3 +531,50 @@ def test_the_provider_response_filter_closes_the_module_not_the_message(
     )
     assert ProviderResponseTextFilter().filter(untouched) is True
     assert untouched.getMessage() == "a whiskeyjack message survives"
+
+
+# ── M1-374: a failed request keeps a value-free cause ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "outcome,cause,status",
+    [
+        (503, "HTTPStatusError", 503),
+        (400, "HTTPStatusError", 400),
+        ("transport", "ConnectError", None),
+        ("json", "JSONDecodeError", None),
+    ],
+)
+def test_a_failed_request_carries_its_cause_type_and_status_only(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, outcome: Any, cause: str, status: Any
+) -> None:
+    """The live comment POST failed on 2026-11-30 and every failure read as one constant.
+
+    The cause's class name and status code are kept; the message stays the constant, and
+    the response body (which can echo the comment) appears nowhere on the exception.
+    """
+    import httpx
+
+    body = b'{"detail": "zq7 response body"}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if outcome == "transport":
+            raise httpx.ConnectError("zq7 connect detail", request=request)
+        if outcome == "json":
+            return httpx.Response(200, content=b"zq7 not json")
+        return httpx.Response(outcome, content=body)
+
+    real_client = httpx.Client
+
+    def mocked(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mocked)
+    with pytest.raises(PosterContractError) as raised:
+        SingleAttemptPoster(client).create_private_comment(1, "comment text zq7")
+    error = raised.value
+    assert str(error) == "Metaculus request failed; outcome may be uncertain"
+    assert error.cause_type == cause
+    assert error.http_status == status
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "zq7" not in repr(vars(error)) and "zq7" not in repr(error.args)

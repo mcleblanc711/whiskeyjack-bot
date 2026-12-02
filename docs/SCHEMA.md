@@ -473,8 +473,9 @@ scoped to a record id, whose `code` is `named_source_absent` (M1-327) or `eviden
 `retrieval_completed`, `model_started`, `model_completed`, `model_response`,
 `cost_reserved`, `cost_settled`, `cost_settled_id`, `cost_corrected`, `cost_corrected_id`,
 `forecast_intent`, `forecast_confirmed`, `comment_intent`, `comment_receipt`,
-`comment_confirmed`, `evidence_gap`, `restored_question_hold`, `restored_spending_hold`,
-`restore_reconciled`.
+`comment_confirmed`, `comment_post_failed`, `comment_receipt_missing`,
+`comment_absence_acknowledged` (M1-374), `evidence_gap`, `restored_question_hold`,
+`restored_spending_hold`, `restore_reconciled`.
 
 ## Lifecycle
 

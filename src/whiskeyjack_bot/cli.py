@@ -334,9 +334,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     tournament = subparsers.add_parser("tournament", help="activated tournament operation")
     commands = tournament.add_subparsers(dest="tournament_command", required=True)
-    for name in ("run-once", "enable", "disable", "status", "reconcile-restored", "correct-costs"):
+    for name in (
+        "run-once",
+        "enable",
+        "disable",
+        "status",
+        "reconcile-restored",
+        "correct-costs",
+        "acknowledge-comment-absence",
+    ):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path, default=Path("config.yaml"))
+        if name == "acknowledge-comment-absence":
+            # M1-374: an operator's attestation that a private comment whose POST left no
+            # receipt does not exist on Metaculus. Re-lists before writing; never posts.
+            command.add_argument("--record-id", required=True)
+            command.add_argument(
+                "--actor", required=True, help="who inspected Metaculus (recorded in the event)"
+            )
+            command.add_argument(
+                "--note", required=True, help="a short note on the inspection (recorded)"
+            )
+            command.add_argument(
+                "--attest-no-comment",
+                action="store_true",
+                help="attest that Metaculus was inspected as the bot account and no comment "
+                "carrying the record's marker exists; the command refuses without it",
+            )
         if name == "correct-costs":
             # M1-348: dry run by default, and a dry run opens the ledger read-only.
             command.add_argument(
@@ -2350,6 +2374,23 @@ def _run_tournament(args: argparse.Namespace) -> int:
                 print(
                     json.dumps(
                         reconcile_restored(connection, config, build_poster(config)), indent=2
+                    )
+                )
+            elif args.tournament_command == "acknowledge-comment-absence":
+                from whiskeyjack_bot.tournament import acknowledge_comment_absence
+
+                print(
+                    json.dumps(
+                        acknowledge_comment_absence(
+                            connection,
+                            config,
+                            build_poster(config),
+                            args.record_id,
+                            actor=args.actor,
+                            note=args.note,
+                            attested=args.attest_no_comment,
+                        ),
+                        indent=2,
                     )
                 )
             elif args.tournament_command == "status":
