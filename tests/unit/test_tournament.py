@@ -3408,7 +3408,11 @@ def _real_poster(monkeypatch: pytest.MonkeyPatch, user: Any, comments: Any) -> A
     from whiskeyjack_bot.metaculus.client import SingleAttemptPoster
 
     def handler(request: httpx.Request) -> httpx.Response:
-        body = user if request.url.path.endswith("/users/me") else comments
+        if request.url.path.endswith("/users/me"):
+            body = user
+        else:
+            # A callable serves pages by offset (round 2); anything else is every page.
+            body = comments(int(request.url.params["offset"])) if callable(comments) else comments
         return httpx.Response(200, content=json.dumps(body).encode())
 
     real_client = httpx.Client
@@ -3460,7 +3464,20 @@ def test_a_complete_empty_listing_through_the_real_adapter_acknowledges(
     assert result["acknowledged"] is True
 
 
-@pytest.mark.parametrize("shape", ["no_text", "text_not_str", "no_next", "count_disagrees"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "no_text",
+        "text_not_str",
+        "no_next",
+        "count_disagrees",
+        "count_not_int",
+        "count_bool",
+        "count_negative",
+        "count_dropped_later",
+        "count_changes_later",
+    ],
+)
 def test_an_incomplete_listing_through_the_real_adapter_refuses(
     case: Any, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
@@ -3468,11 +3485,29 @@ def test_an_incomplete_listing_through_the_real_adapter_refuses(
     conn = case[0]
     record_id = _stuck_comment(case)
     comment = {"id": 9, "author": {"id": 42}, "on_post": _post_of(conn), "is_private": True}
-    comments: dict[str, Any] = {
+    other = {**comment, "text": "an unrelated comment"}
+
+    def paged(first_count: int, last: dict[str, Any]) -> Any:
+        # Round 2: a first page that says there are two, one of them served, then a terminal
+        # page that drops or changes the count. The adapter steps by 100, so a server that
+        # pages by one would hide the second comment.
+        def serve(offset: int) -> dict[str, Any]:
+            if offset == 0:
+                return {"count": first_count, "next": "page-2", "results": [other]}
+            return {"next": None, "results": [], **last}
+
+        return serve
+
+    comments: Any = {
         "no_text": {"count": 1, "next": None, "results": [comment]},
         "text_not_str": {"count": 1, "next": None, "results": [{**comment, "text": None}]},
         "no_next": {"count": 1, "results": []},
         "count_disagrees": {"count": 1, "next": None, "results": []},
+        "count_not_int": {"count": "1", "next": None, "results": []},
+        "count_bool": {"count": False, "next": None, "results": []},
+        "count_negative": {"count": -1, "next": None, "results": []},
+        "count_dropped_later": paged(2, {}),
+        "count_changes_later": paged(2, {"count": 1}),
     }[shape]
     error = _real_refuses(case, _real_poster(monkeypatch, {"id": 42}, comments), record_id)
     assert "inconclusive" in str(error)
@@ -3519,6 +3554,42 @@ def test_a_command_line_syntax_error_withholds_the_note(capsys: Any, tail: list[
     assert "values withheld" in captured.err
     for value in ("zq7", "SENTINEL", ACK_ACTOR, "01a22db5"):
         assert value not in captured.err and value not in captured.out
+
+
+def test_the_public_parser_withholds_the_note_too(capsys: Any) -> None:
+    """Round 2. `build_parser().parse_args` is a public path (the runbook test walks it)."""
+    from whiskeyjack_bot.cli import build_parser
+
+    with pytest.raises(SystemExit) as raised:
+        build_parser().parse_args(
+            [
+                "tournament",
+                "acknowledge-comment-absence",
+                "--record-id",
+                "01a22db5-5cb0-75b7-817a-f651e90b437a",
+                "--actor",
+                ACK_ACTOR,
+                "--attest-no-comment",
+                "--note",
+                "Inspected",
+                "zq7-SENTINEL",
+            ]
+        )
+    assert raised.value.code == 2
+    err = capsys.readouterr().err
+    assert "values withheld" in err and "zq7" not in err
+
+
+def test_a_config_path_named_like_the_command_does_not_change_another_command(
+    capsys: Any,
+) -> None:
+    """Round 2. The decision is the parsed subcommand, never a token anywhere in argv."""
+    from whiskeyjack_bot import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["tournament", "status", "--config", "acknowledge-comment-absence", "--zq7"])
+    err = capsys.readouterr().err
+    assert "unrecognized arguments: --zq7" in err and "values withheld" not in err
 
 
 def test_another_command_keeps_argparse_s_own_message(capsys: Any) -> None:

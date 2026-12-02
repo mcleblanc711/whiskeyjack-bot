@@ -289,13 +289,16 @@ class SingleAttemptPoster:
         """Every private comment by ``account_id`` on ``post_id``, across pages.
 
         ``require_complete`` (M1-374) is for a caller that will treat an empty result as
-        proof of absence: a paginated page must carry the ``next`` key, terminal or not, and
-        a page's integer ``count``, where present, must equal what was collected. Without it
-        a page with no ``next`` is read as the last one, which is the recovery path's
-        behaviour and unchanged: there a negative read leaves the record pending.
+        proof of absence. Every paginated page must carry the ``next`` key, terminal or not.
+        A ``count``, where a page supplies one, must be an int and agree with
+        every other page's. The first one seen is kept, so a later page that omits it cannot
+        discard it, and at the end it must equal what was collected. Without the flag a page
+        with no ``next`` is read as the last one, which is the recovery path's behaviour and
+        unchanged: there a negative read leaves the record pending.
         """
         results: list[dict[str, Any]] = []
         offset = 0
+        expected: int | None = None
         while True:
             data = self._json_request(
                 "GET",
@@ -313,11 +316,19 @@ class SingleAttemptPoster:
             if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
                 raise PosterContractError("Metaculus comments are unreadable")
             results.extend(page)
-            if require_complete and isinstance(data, dict) and "next" not in data:
-                raise PosterContractError("Metaculus comment listing is incomplete")
+            if require_complete and isinstance(data, dict):
+                if "next" not in data:
+                    raise PosterContractError("Metaculus comment listing is incomplete")
+                if "count" in data:
+                    count = data["count"]
+                    # A negative count needs no clause: it can never equal what was collected.
+                    if type(count) is not int:
+                        raise PosterContractError("Metaculus comment listing is incomplete")
+                    if expected is not None and count != expected:
+                        raise PosterContractError("Metaculus comment listing is incomplete")
+                    expected = count
             if isinstance(data, dict) and data.get("next") is None:
-                count = data.get("count")
-                if require_complete and type(count) is int and count != len(results):
+                if require_complete and expected is not None and expected != len(results):
                     raise PosterContractError("Metaculus comment listing is incomplete")
                 return results
             if isinstance(data, list) and len(page) < 100:

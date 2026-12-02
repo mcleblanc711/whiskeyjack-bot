@@ -18269,3 +18269,42 @@ the check: the bot account has no comments on post 46836, so `count` is 0 there.
 opening or locking the lock file escape to public tournament callers. That is pre-existing
 and shared with `run_once` and `reconcile_restored`.
 
+**Round 2: CHANGES REQUESTED on `a9db79d`** (`--previous-reviewed 352a78e`). B2 is closed. Two
+blockers remained, and both were reproduced at `a9db79d` before any fix.
+
+**B1 (still open): pagination metadata.** Two shapes still acknowledged:
+- `{"count": "1", "next": null, "results": []}`. The strict check read only an int `count`,
+  so a string was ignored.
+- A first page saying `count: 2` with one comment and a `next`, then a terminal page with no
+  `count`. The adapter steps `offset` by 100, so a server paging by one hides the rest, and
+  the terminal page's missing count erased the evidence.
+
+Fix, in strict mode only:
+- A supplied `count` must be an exact `int`.
+- The first `count` seen is kept, and every later page's must agree with it.
+- At the end, the kept count must equal what was collected.
+
+A separate `count < 0` clause was written and then removed: a mutation survived it, because a
+negative count can never equal the number collected, so the end check already refuses it.
+Recovery's default read is unchanged, and a test asserts that against the same pages.
+
+**B3 (still open): the public parser, and a false positive.** Two problems:
+- `build_parser().parse_args(...)`, which the runbook test walks, still echoed the token.
+  Only `main` set the top-level flag.
+- `main` decided by matching raw argv, so `tournament status --config
+  acknowledge-comment-absence --typo` got the quoting advice.
+
+Fix: `_Parser.parse_args` parses known arguments first and decides from the **parsed**
+subcommand (`tournament_command`). The argv match in `main` is gone. `parse_args` carries one
+`# type: ignore[override]`, because typeshed declares it as overloads and the override is a
+single signature.
+
+**Mutation, round-2 guards: 4 of 4 killed**, after removing the equivalent `count < 0` mutant.
+The guards:
+- `count` type
+- page-to-page agreement
+- the kept count at the end
+- the parsed-subcommand branch
+
+Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r2.py`.
+

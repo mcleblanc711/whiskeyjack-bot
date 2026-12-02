@@ -44,18 +44,36 @@ class _Parser(argparse.ArgumentParser):
     operator may write anything into. With ``withhold_values`` set the error says what kind
     of mistake it was and nothing it was given. Subparsers are built from ``type(parent)``,
     so the flag can be set on any of them.
+
+    Unrecognized arguments are reported by the *top-level* parser, after the subcommand has
+    parsed, so :meth:`parse_args` decides there from the parsed subcommand (round 2) --
+    never from matching raw argv, where a config path that happens to equal the command's
+    name would switch the message for an unrelated command.
     """
 
     withhold_values = False
 
+    def parse_args(  # type: ignore[override]
+        self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None
+    ) -> argparse.Namespace:
+        parsed, extras = self.parse_known_args(args, namespace)
+        if extras:
+            if getattr(parsed, "tournament_command", None) == ACKNOWLEDGE_COMMAND:
+                self._withheld()
+            self.error("unrecognized arguments: " + " ".join(extras))
+        return parsed
+
+    def _withheld(self) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(
+            2,
+            f"{self.prog}: error: invalid arguments (values withheld); "
+            "quote a --note that contains spaces\n",
+        )
+
     def error(self, message: str) -> NoReturn:
         if self.withhold_values:
-            self.print_usage(sys.stderr)
-            self.exit(
-                2,
-                f"{self.prog}: error: invalid arguments (values withheld); "
-                "quote a --note that contains spaces\n",
-            )
+            self._withheld()
         super().error(message)
 
 
@@ -2600,10 +2618,6 @@ def _run_experiment(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    tokens = list(sys.argv[1:] if argv is None else argv)
-    if ACKNOWLEDGE_COMMAND in tokens and isinstance(parser, _Parser):
-        # An unrecognized token is reported by the top-level parser, not the subcommand's.
-        parser.withhold_values = True
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()

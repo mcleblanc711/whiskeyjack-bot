@@ -600,7 +600,15 @@ def _serving(monkeypatch: pytest.MonkeyPatch, body: Any) -> list[Any]:
 
 @pytest.mark.parametrize(
     "body",
-    [{"count": 1, "results": []}, {"results": []}, {"count": 1, "next": None, "results": []}],
+    [
+        {"count": 1, "results": []},
+        {"results": []},
+        {"count": 1, "next": None, "results": []},
+        {"count": "0", "next": None, "results": []},
+        {"count": None, "next": None, "results": []},
+        {"count": True, "next": None, "results": [{"id": 1}]},
+        {"count": -1, "next": None, "results": []},
+    ],
 )
 def test_a_complete_listing_refuses_an_unterminated_or_short_page(
     client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
@@ -652,3 +660,51 @@ def test_the_exact_account_read_returns_the_id_from_users_me(
     seen = _serving(monkeypatch, {"id": 42})
     assert SingleAttemptPoster(client).get_current_user_id_exact() == 42
     assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me")
+
+
+@pytest.mark.parametrize("last", [{}, {"count": 1}, {"count": 3}])
+def test_a_complete_listing_keeps_the_first_count_across_pages(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, last: dict[str, Any]
+) -> None:
+    """M1-374 round 2: a later page that drops or changes `count` cannot discard it."""
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["offset"] == "0":
+            body: dict[str, Any] = {"count": 2, "next": "more", "results": [{"id": 1}]}
+        else:
+            body = {"next": None, "results": [], **last}
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    poster = SingleAttemptPoster(client)
+    with pytest.raises(PosterContractError, match="incomplete"):
+        poster.list_my_comments(1, 42, require_complete=True)
+    assert poster.list_my_comments(1, 42) == [{"id": 1}], "recovery's read is unchanged"
+
+
+def test_a_complete_listing_accepts_two_consistent_pages(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        first = request.url.params["offset"] == "0"
+        body = {
+            "count": 2,
+            "next": "more" if first else None,
+            "results": [{"id": 1 if first else 2}],
+        }
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    assert SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True) == [
+        {"id": 1},
+        {"id": 2},
+    ]
