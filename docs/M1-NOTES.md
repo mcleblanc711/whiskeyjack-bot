@@ -18308,3 +18308,7 @@ The guards:
 
 Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r2.py`.
 
+`test_sdk_contract`'s reach gate flagged the new `getattr(parsed, "tournament_command", None)`.
+It gets a "not third party" row: the Namespace comes from this module's own parser, and the
+default covers every non-`tournament` command. The scanner was not routed around.
+

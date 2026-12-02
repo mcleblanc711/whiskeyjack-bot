@@ -136,6 +136,11 @@ THIRD_PARTY_REACHES: dict[tuple[str, str], str] = {
         "last_cost at all (confirmed by execution), so the getattr default is what every "
         "other Forecaster implementation actually takes"
     ),
+    ("cli.py", "tournament_command"): (
+        "not third party -- the argparse Namespace this module's own parser built; the "
+        "attribute exists only when the `tournament` subcommand was parsed, and the default "
+        "is every other command (M1-374)"
+    ),
     # --- not third party: this project's own optional dataclass fields ---
     ("forecast/artifacts.py", "request"): "not third party",
     ("forecast/artifacts.py", "raw_responses"): "not third party",
