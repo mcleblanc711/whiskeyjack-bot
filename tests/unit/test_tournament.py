@@ -3477,6 +3477,7 @@ def test_a_complete_empty_listing_through_the_real_adapter_acknowledges(
         "count_dropped_later",
         "count_changes_later",
         "bare_array_after_count",
+        "small_pages_no_count",
     ],
 )
 def test_an_incomplete_listing_through_the_real_adapter_refuses(
@@ -3512,9 +3513,18 @@ def test_an_incomplete_listing_through_the_real_adapter_refuses(
         "bare_array_after_count": lambda offset: (
             {"count": 2, "next": "page-2", "results": [other]} if offset == 0 else []
         ),
+        # Round 4: no count anywhere, a page size of one, and the marker on the second page.
+        "small_pages_no_count": lambda offset: (
+            {"next": "?limit=1&offset=1", "results": [other]}
+            if offset == 0
+            else {"next": None, "results": [{**comment, "text": f"[whiskeyjack:{record_id}]"}]}
+            if offset == 1
+            else {"next": None, "results": []}
+        ),
     }[shape]
     error = _real_refuses(case, _real_poster(monkeypatch, {"id": 42}, comments), record_id)
-    assert "inconclusive" in str(error)
+    expected = "marker exists" if shape == "small_pages_no_count" else "inconclusive"
+    assert expected in str(error)
 
 
 @pytest.mark.parametrize(

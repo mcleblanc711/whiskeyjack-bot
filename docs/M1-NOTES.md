@@ -18324,3 +18324,26 @@ Fix: one `terminal` condition covers both shapes, and the strict kept-count chec
 the single return. The default read is unchanged. The real-adapter refusal test gains the
 mixed-shape case.
 
+**Round 4: CHANGES REQUESTED on `ea33094`** (`--previous-reviewed 827c6c6`). B1, B2 and B3 are
+closed for every case reported so far.
+
+One new case of the same blocker: with **no `count` on any page** and a server page size below
+the requested 100, the adapter stepped `offset` by 100. It skipped offsets 1–99 and read the
+empty page at 100 as the end. The reviewer's marker comment sat at offset 1, and the command
+acknowledged.
+
+It was reproduced with a poster-level test, which records the offsets requested: `[0, 100]`
+before the fix, `[0, 1]` after.
+
+Fix, in strict mode only:
+- The next offset is the number of results collected so far, so nothing a smaller page left
+  over is skipped.
+- A non-terminal page with no results refuses, because it cannot advance.
+
+This was chosen over parsing the offset out of the `next` URL. It needs no reading of a
+provider-supplied URL, and it is correct for any page size. The default read keeps its fixed
+step of 100, which a test asserts.
+
+The real-adapter test gains `small_pages_no_count`. It now refuses with "a comment carrying
+the marker exists", because the marker page is actually read.
+

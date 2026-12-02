@@ -294,7 +294,9 @@ class SingleAttemptPoster:
         every other page's. The first one seen is kept, so a later page that omits it cannot
         discard it, and at the end it must equal what was collected. Without the flag a page
         with no ``next`` is read as the last one, which is the recovery path's behaviour and
-        unchanged: there a negative read leaves the record pending.
+        unchanged: there a negative read leaves the record pending. In strict mode the next
+        offset is the number of results collected so far, so a server whose pages are smaller
+        than the requested 100 is read in full, and a non-terminal empty page refuses.
         """
         results: list[dict[str, Any]] = []
         offset = 0
@@ -336,7 +338,16 @@ class SingleAttemptPoster:
                 if require_complete and expected is not None and expected != len(results):
                     raise PosterContractError("Metaculus comment listing is incomplete")
                 return results
-            offset += 100
+            if require_complete:
+                # Round 4: step by what the pages actually held, not by the requested 100. A
+                # server with smaller pages would otherwise have its later results skipped,
+                # and with no `count` nothing would show it. A page that says there is more
+                # but holds nothing cannot advance, so it is not evidence of anything.
+                if not page:
+                    raise PosterContractError("Metaculus comment listing is incomplete")
+                offset = len(results)
+            else:
+                offset += 100
             if offset >= 10000:
                 raise PosterContractError("Metaculus comment pagination exceeded its bound")
 

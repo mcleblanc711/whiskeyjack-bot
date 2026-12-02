@@ -714,3 +714,48 @@ def test_a_complete_listing_accepts_two_consistent_pages(
         {"id": 1},
         {"id": 2},
     ]
+
+
+def test_a_complete_listing_steps_by_what_each_page_returned(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1-374 round 4: a server whose pages are smaller than the requested 100.
+
+    With no `count` anywhere, stepping by 100 skipped offsets 1-99 and read the empty page at
+    100 as the end. In strict mode the next offset is how many results have been collected,
+    so nothing a continuation advertised is skipped. The default read keeps its fixed step.
+    """
+    import httpx
+
+    seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        seen.append(offset)
+        body: dict[str, Any]
+        if offset == 0:
+            body = {"next": "more?limit=1&offset=1", "results": [{"id": 1}]}
+        elif offset == 1:
+            body = {"next": None, "results": [{"id": 2}]}
+        else:
+            body = {"next": None, "results": []}
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    poster = SingleAttemptPoster(client)
+    assert poster.list_my_comments(1, 42, require_complete=True) == [{"id": 1}, {"id": 2}]
+    assert seen == [0, 1]
+    seen.clear()
+    assert poster.list_my_comments(1, 42) == [{"id": 1}], "recovery's read is unchanged"
+    assert seen == [0, 100]
+
+
+def test_a_complete_listing_refuses_an_empty_page_that_says_there_is_more(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serving(monkeypatch, {"next": "more", "results": []})
+    with pytest.raises(PosterContractError, match="incomplete"):
+        SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True)
