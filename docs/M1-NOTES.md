@@ -18347,3 +18347,18 @@ step of 100, which a test asserts.
 The real-adapter test gains `small_pages_no_count`. It now refuses with "a comment carrying
 the marker exists", because the marker page is actually read.
 
+**Round 5: APPROVE on `5b71aec`** (`--previous-reviewed ea33094`). B1, B2 and B3 are all
+closed, the reviewer replaying the short-page case against both revisions (`[0, 100]` before,
+`[0, 1]` after). There are no new blockers.
+
+The one non-blocking item, repeated from round 1, is to sanitize `worker_lock`'s raw `OSError`.
+That behaviour is pre-existing and shared with `run_once` and `reconcile_restored`, and it is
+offered to the owner as a backlog row rather than fixed on the approved tree.
+
+Five rounds. Every blocker after round 1 was a further shape of one finding: the
+acknowledgement turns a negative listing read, which recovery only ever treated as "still
+pending", into a permanent record. Each round found a different way a listing could look
+complete without being complete. The lesson for the next item that turns an absence into a
+record: specify completeness of the read up front, covering the count, its consistency across
+pages, both terminal shapes, and progress by what was received. Do not lean on the matcher.
+
