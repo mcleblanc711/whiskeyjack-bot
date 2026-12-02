@@ -24,6 +24,8 @@ LEDGER_TABLES = {
     "research_documents",
     "research_document_locales",
     "shadow_forecasts",
+    # M1-614's 021: labelled never-submittable forecast arms (D62).
+    "forecast_arms",
     "approval_events",
     "submission_attempts",
     "submission_verifications",

@@ -3,7 +3,7 @@
 The acceptance criterion is *"Exports round-trip record IDs/counts and never mutate
 SQLite"*, and both halves are stricter than they read:
 
-- **Round-trip** is set equality of primary identifiers, per table, for all seventeen --
+- **Round-trip** is set equality of primary identifiers, per table, for all eighteen --
   not a count, and not a one-sided subset. A one-sided check passes on an export that
   drops rows, which is the vacuity M1-501 lost a round to. It is also worth nothing on an
   empty table, so `test_the_seed_reaches_every_table` refuses to let that pass unnoticed.
@@ -61,7 +61,7 @@ FAKE_SECRET = "privateFAKE123456"
 
 
 def _seed_every_table(conn: sqlite3.Connection) -> None:
-    """Write at least one row into each of the seventeen exported tables.
+    """Write at least one row into each of the eighteen exported tables.
 
     Raw SQL rather than the production writers, and deliberately: the point here is the
     *schema's* full surface, including tables whose writers are still Not Started
@@ -197,6 +197,35 @@ def _seed_every_table(conn: sqlite3.Connection) -> None:
             TS,
         ),
     )
+    # 021 (M1-614): a forecast arm, paired with `rec-1`. The validation trigger reads these nine
+    # record fields (identity, pairing, prompt, the run it cites, and "no chain"), so the JSON
+    # carries them. The rest of the record's shape is the verified reader's check, not SQL's.
+    conn.execute(
+        "INSERT INTO forecast_arms (arm_id, paired_record_id, question_id, tournament_id, "
+        "arm_label, sample_index, research_packet_sha256, packet_schema_version, "
+        "retrieval_run_ids_json, prompt_version, prompt_sha256, record_json, record_sha256, "
+        "raw_output_path, cost_usd, model_invocations, created_at_utc) VALUES ('arm-1', "
+        "'rec-1', 100, 'minibench', 'aggregation_member', 0, ?, '1.0.0', '[\"run-1\"]', "
+        "'1.0.0', ?, ?, ?, NULL, 0.01, 1, ?)",
+        (
+            SHA,
+            SHA,
+            json.dumps(
+                {
+                    "record_id": "arm-1",
+                    "question_id": 100,
+                    "tournament_id": "minibench",
+                    "forecast_version": 1,
+                    "parent_record_id": None,
+                    "retrieval_run_id": "run-1",
+                    "research_packet_sha256": SHA,
+                    "model_settings": {"prompt_sha256": SHA, "prompt_version": "1.0.0"},
+                }
+            ),
+            SHA,
+            TS,
+        ),
+    )
     # 016 (M2-713): a reconciliation belongs to a post the ledger never recorded, so it needs
     # a second record on a question `rec-1`'s attempt does not hold (012's whole-question guard).
     seed_reconciled_post(
@@ -325,7 +354,7 @@ def test_the_hand_written_spec_matches_the_schema_column_by_column(ledger_path: 
 def test_the_export_round_trips_every_identifier_in_every_table(
     ledger_path: Path, tmp_path: Path, export_format: str
 ) -> None:
-    """Set equality per table, both directions, for all seventeen.
+    """Set equality per table, both directions, for all eighteen.
 
     Equality rather than `<=` or `>=`: a subset check passes on an export that drops rows
     and a superset check passes on one that invents them, and the criterion means neither.
