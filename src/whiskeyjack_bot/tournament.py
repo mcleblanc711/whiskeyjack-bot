@@ -640,8 +640,9 @@ def comment_post_failure(exc: BaseException) -> dict[str, Any]:
     poster replaces every failure with that one class, so without its cause the row would
     say the same thing about every failure.
     """
-    cause = getattr(exc, "cause_type", None) if isinstance(exc, PosterContractError) else None
-    status = getattr(exc, "http_status", None) if isinstance(exc, PosterContractError) else None
+    # Plain attribute reads: this package's own class, which sets both in `__init__`.
+    cause = exc.cause_type if isinstance(exc, PosterContractError) else None
+    status = exc.http_status if isinstance(exc, PosterContractError) else None
     return {
         "error_type": type(exc).__name__,
         "cause_type": cause if type(cause) is str else None,
