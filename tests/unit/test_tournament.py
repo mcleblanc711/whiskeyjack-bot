@@ -3409,6 +3409,9 @@ def _real_poster(monkeypatch: pytest.MonkeyPatch, user: Any, comments: Any) -> A
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/users/me"):
+            # What Metaculus does live: the unslashed path redirects, and httpx stops there.
+            return httpx.Response(301, headers={"Location": str(request.url) + "/"})
+        if request.url.path.endswith("/users/me/"):
             body = user
         else:
             # A callable serves pages by offset (round 2); anything else is every page.

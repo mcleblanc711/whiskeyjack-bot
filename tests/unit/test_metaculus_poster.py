@@ -659,7 +659,9 @@ def test_the_exact_account_read_returns_the_id_from_users_me(
 ) -> None:
     seen = _serving(monkeypatch, {"id": 42})
     assert SingleAttemptPoster(client).get_current_user_id_exact() == 42
-    assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me")
+    # The trailing slash is the live path: without it Metaculus answers 301, which httpx
+    # does not follow, so the read failed on the first live run (2026-12-02).
+    assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me/")
 
 
 @pytest.mark.parametrize("last", [{}, {"count": 1}, {"count": 3}, "bare"])
