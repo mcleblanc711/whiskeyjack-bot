@@ -275,9 +275,12 @@ class SingleAttemptPoster:
         M1-374. ``get_current_user_id`` goes through the SDK, which applies ``int()`` to the
         payload, so ``{"id": 42.5}`` or ``{"id": "42"}`` reads as account 42. The comment-
         absence acknowledgement binds an append-only attestation to this account, so it
-        reads the raw payload instead. Same endpoint, same auth, no retry.
+        reads the raw payload instead. Same endpoint (with the trailing slash the API redirects
+        to), same auth, no retry.
         """
-        data = self._json_request("GET", "users/me")
+        # The trailing slash is required: Metaculus answers `users/me` with a 301, which the
+        # SDK's `requests` follows and httpx does not (the first live run, 2026-12-02).
+        data = self._json_request("GET", "users/me/")
         identifier = data.get("id") if isinstance(data, dict) else None
         if type(identifier) is not int or identifier <= 0:
             raise PosterContractError("Metaculus account identity is unreadable")

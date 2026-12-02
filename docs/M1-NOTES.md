@@ -18362,3 +18362,31 @@ complete without being complete. The lesson for the next item that turns an abse
 record: specify completeness of the read up front, covering the count, its consistency across
 pages, both terminal shapes, and progress by what was received. Do not lean on the matcher.
 
+### Hotfix — `users/me/` needs its trailing slash (`feat/m1-374-users-me-slash`)
+
+The first live run of the merged command (2026-12-02 10:26 CST, on `1ce2d89`) refused with
+"cannot read the bot account; nothing acknowledged", and wrote nothing. The cause was
+diagnosed with one read-only call reading the new `PosterContractError` attributes, which was
+AC4's diagnosability working on its first live use. `users/me` answers **301**
+(`HTTPStatusError`, 301), and `users/me/` returns a dict with an `int` id.
+
+The SDK's `get_current_user_id` uses `requests`, which follows the redirect silently.
+Round 1's B2 fix moved the acknowledgement's account read onto the adapter's own httpx
+`_json_request`, which does not follow it. The mocked transport served any path, so no
+offline test could see the difference.
+
+Fix: request `users/me/`. Two tests changed:
+- The poster test pins the trailing slash.
+- The tournament-level mock now answers the unslashed path with a 301, the way live does.
+
+Both fail with the slash removed.
+
+**The live listing shape is now known.** It was checked in the same session with one
+read-only GET of post 46836 (value-free output only). The page is a dict with `count`
+(int), `next`, `previous`, `results` and `total_count`. `count` (0) equals `len(results)`,
+`next` is null, and `list_my_comments(..., require_complete=True)` accepts it. This retires
+the standing risk recorded for the strict listing above.
+
+**Lesson:** a mock that answers any path cannot catch a path bug. A test mock for a live
+endpoint should refuse the paths the live endpoint refuses, or at least pin the exact path.
+
