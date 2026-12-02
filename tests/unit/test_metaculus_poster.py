@@ -662,16 +662,22 @@ def test_the_exact_account_read_returns_the_id_from_users_me(
     assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me")
 
 
-@pytest.mark.parametrize("last", [{}, {"count": 1}, {"count": 3}])
+@pytest.mark.parametrize("last", [{}, {"count": 1}, {"count": 3}, "bare"])
 def test_a_complete_listing_keeps_the_first_count_across_pages(
-    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, last: dict[str, Any]
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, last: Any
 ) -> None:
-    """M1-374 round 2: a later page that drops or changes `count` cannot discard it."""
+    """M1-374 round 2: a later page that drops or changes `count` cannot discard it.
+
+    Round 3: nor can a terminal page in the other shape the adapter reads, a bare array.
+    """
     import httpx
 
     def handler(request: httpx.Request) -> httpx.Response:
+        body: Any
         if request.url.params["offset"] == "0":
-            body: dict[str, Any] = {"count": 2, "next": "more", "results": [{"id": 1}]}
+            body = {"count": 2, "next": "more", "results": [{"id": 1}]}
+        elif last == "bare":
+            body = []
         else:
             body = {"next": None, "results": [], **last}
         return httpx.Response(200, content=json.dumps(body).encode())

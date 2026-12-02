@@ -18312,3 +18312,15 @@ Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r2.py`.
 It gets a "not third party" row: the Namespace comes from this module's own parser, and the
 default covers every non-`tournament` command. The scanner was not routed around.
 
+**Round 3: CHANGES REQUESTED on `827c6c6`** (`--previous-reviewed a9db79d`). B2 and B3 are
+closed.
+
+B1 stayed open on one combination: a counted dict page, then a terminal **bare array**. The
+bare-array return skipped the kept-count check, so a listing that declared two results and
+supplied one acknowledged. It was reproduced with a poster-level test, which failed before the
+fix and stands as this guard's mutation evidence.
+
+Fix: one `terminal` condition covers both shapes, and the strict kept-count check runs before
+the single return. The default read is unchanged. The real-adapter refusal test gains the
+mixed-shape case.
+

@@ -3476,6 +3476,7 @@ def test_a_complete_empty_listing_through_the_real_adapter_acknowledges(
         "count_negative",
         "count_dropped_later",
         "count_changes_later",
+        "bare_array_after_count",
     ],
 )
 def test_an_incomplete_listing_through_the_real_adapter_refuses(
@@ -3508,6 +3509,9 @@ def test_an_incomplete_listing_through_the_real_adapter_refuses(
         "count_negative": {"count": -1, "next": None, "results": []},
         "count_dropped_later": paged(2, {}),
         "count_changes_later": paged(2, {"count": 1}),
+        "bare_array_after_count": lambda offset: (
+            {"count": 2, "next": "page-2", "results": [other]} if offset == 0 else []
+        ),
     }[shape]
     error = _real_refuses(case, _real_poster(monkeypatch, {"id": 42}, comments), record_id)
     assert "inconclusive" in str(error)

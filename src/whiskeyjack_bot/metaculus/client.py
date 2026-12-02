@@ -327,11 +327,14 @@ class SingleAttemptPoster:
                     if expected is not None and count != expected:
                         raise PosterContractError("Metaculus comment listing is incomplete")
                     expected = count
-            if isinstance(data, dict) and data.get("next") is None:
+            terminal = (isinstance(data, dict) and data.get("next") is None) or (
+                isinstance(data, list) and len(page) < 100
+            )
+            if terminal:
+                # Round 3: one check before either terminal return, so a page in the other
+                # shape (a bare array after a counted page) cannot skip the kept count.
                 if require_complete and expected is not None and expected != len(results):
                     raise PosterContractError("Metaculus comment listing is incomplete")
-                return results
-            if isinstance(data, list) and len(page) < 100:
                 return results
             offset += 100
             if offset >= 10000:
