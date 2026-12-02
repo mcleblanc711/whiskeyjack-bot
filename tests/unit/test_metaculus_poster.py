@@ -578,3 +578,77 @@ def test_a_failed_request_carries_its_cause_type_and_status_only(
     assert error.http_status == status
     assert error.__cause__ is None and error.__suppress_context__
     assert "zq7" not in repr(vars(error)) and "zq7" not in repr(error.args)
+
+
+def _serving(monkeypatch: pytest.MonkeyPatch, body: Any) -> list[Any]:
+    import httpx
+
+    seen: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+
+    def mocked(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mocked)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"count": 1, "results": []}, {"results": []}, {"count": 1, "next": None, "results": []}],
+)
+def test_a_complete_listing_refuses_an_unterminated_or_short_page(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    """M1-374 round 1: an empty result is proof of absence only from a page that says so."""
+    _serving(monkeypatch, body)
+    with pytest.raises(PosterContractError, match="incomplete"):
+        SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"count": 1, "results": []}, {"results": []}, {"count": 1, "next": None, "results": []}],
+)
+def test_the_recovery_listing_is_unchanged(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    """Without the flag the same pages read as before: recovery's negative read only pends."""
+    _serving(monkeypatch, body)
+    assert SingleAttemptPoster(client).list_my_comments(1, 42) == []
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"count": 0, "next": None, "previous": None, "results": []}, []),
+        ([{"id": 1, "text": "x"}], [{"id": 1, "text": "x"}]),
+    ],
+)
+def test_a_complete_listing_accepts_a_terminated_page_and_a_short_bare_list(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any, expected: Any
+) -> None:
+    _serving(monkeypatch, body)
+    assert SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True) == expected
+
+
+@pytest.mark.parametrize("body", [{"id": 42.5}, {"id": "42"}, {"id": True}, {"id": -1}, {}, [42]])
+def test_the_exact_account_read_refuses_anything_but_a_positive_int(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    _serving(monkeypatch, body)
+    with pytest.raises(PosterContractError, match="account identity is unreadable"):
+        SingleAttemptPoster(client).get_current_user_id_exact()
+
+
+def test_the_exact_account_read_returns_the_id_from_users_me(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _serving(monkeypatch, {"id": 42})
+    assert SingleAttemptPoster(client).get_current_user_id_exact() == 42
+    assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me")

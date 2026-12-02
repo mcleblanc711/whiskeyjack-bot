@@ -71,6 +71,9 @@ class Platform:
     def get_current_user_id(self) -> int:
         return self.account
 
+    def get_current_user_id_exact(self) -> int:
+        return self.account
+
     def get_all_open_questions_from_tournament(self, project: int, **kwargs: Any) -> list[Any]:
         assert project == 32977
         return (
@@ -114,7 +117,9 @@ class Platform:
             raise TimeoutError
         return comment
 
-    def list_my_comments(self, post_id: int, account_id: int) -> list[dict[str, Any]]:
+    def list_my_comments(
+        self, post_id: int, account_id: int, *, require_complete: bool = False
+    ) -> list[dict[str, Any]]:
         self.list_calls += 1
         if self.list_error:
             raise requests.ConnectionError("comment listing unavailable")
@@ -3163,7 +3168,7 @@ def test_an_unreadable_bot_account_refuses(case: Any, monkeypatch: pytest.Monkey
     def broken() -> int:
         raise requests.ConnectionError("account read zq7")
 
-    monkeypatch.setattr(case[2], "get_current_user_id", broken)
+    monkeypatch.setattr(case[2], "get_current_user_id_exact", broken)
     assert "cannot read the bot account" in str(_refuses(case, record_id))
 
 
@@ -3252,9 +3257,9 @@ def test_a_comment_confirmed_during_the_re_list_refuses(case: Any) -> None:
     record_id = _stuck_comment(case)
     real = platform.list_my_comments
 
-    def confirm_then_list(post_id: int, account_id: int) -> list[dict[str, Any]]:
+    def confirm_then_list(post_id: int, account_id: int, **kwargs: Any) -> list[dict[str, Any]]:
         append(conn, "comment_confirmed", record_id, {"comment_id": 1})
-        return real(post_id, account_id)
+        return real(post_id, account_id, **kwargs)
 
     platform.list_my_comments = confirm_then_list  # type: ignore[method-assign]
     with pytest.raises(TournamentError, match="changed during acknowledgement"):
@@ -3390,3 +3395,136 @@ def test_a_receipted_comment_records_no_diagnostic(case: Any) -> None:
     poll(case)
     assert _comment_rows(conn, "comment_receipt_missing") == []
     assert _comment_rows(conn, "comment_post_failed") == []
+
+
+# Round 1: the same refusals through the real poster adapter, against mocked HTTP.
+
+
+def _real_poster(monkeypatch: pytest.MonkeyPatch, user: Any, comments: Any) -> Any:
+    """`SingleAttemptPoster` over a fake-token client, serving `user` and `comments`."""
+    import httpx
+    from forecasting_tools.helpers.metaculus_client import MetaculusClient
+
+    from whiskeyjack_bot.metaculus.client import SingleAttemptPoster
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = user if request.url.path.endswith("/users/me") else comments
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+
+    def mocked(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mocked)
+    client = MetaculusClient(token="fake-token-for-tests")
+    client.sleep_time_between_requests_min = 0.0
+    client.sleep_jitter_seconds = 0.0
+    return SingleAttemptPoster(client)
+
+
+def _post_of(conn: sqlite3.Connection) -> int:
+    return int(
+        json.loads(
+            conn.execute(
+                "SELECT data FROM tournament_events WHERE kind='comment_intent'"
+            ).fetchone()[0]
+        )["post_id"]
+    )
+
+
+def _real_refuses(case: Any, poster: Any, record_id: str) -> TournamentError:
+    conn, config, *_ = case
+    before = _journal_size(conn)
+    with pytest.raises(TournamentError) as raised:
+        whiskeyjack_tournament.acknowledge_comment_absence(
+            conn, config, poster, record_id, actor=ACK_ACTOR, note=ACK_NOTE, attested=True
+        )
+    assert _journal_size(conn) == before
+    assert record_id not in str(raised.value) and ACK_NOTE not in str(raised.value)
+    return raised.value
+
+
+def test_a_complete_empty_listing_through_the_real_adapter_acknowledges(
+    case: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The positive control for the refusals below: the shape a real negative read has."""
+    conn, config, *_ = case
+    record_id = _stuck_comment(case)
+    poster = _real_poster(
+        monkeypatch, {"id": 42}, {"count": 0, "next": None, "previous": None, "results": []}
+    )
+    result = whiskeyjack_tournament.acknowledge_comment_absence(
+        conn, config, poster, record_id, actor=ACK_ACTOR, note=ACK_NOTE, attested=True
+    )
+    assert result["acknowledged"] is True
+
+
+@pytest.mark.parametrize("shape", ["no_text", "text_not_str", "no_next", "count_disagrees"])
+def test_an_incomplete_listing_through_the_real_adapter_refuses(
+    case: Any, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Round 1, B1. Each of these read as an empty or marker-free listing and acknowledged."""
+    conn = case[0]
+    record_id = _stuck_comment(case)
+    comment = {"id": 9, "author": {"id": 42}, "on_post": _post_of(conn), "is_private": True}
+    comments: dict[str, Any] = {
+        "no_text": {"count": 1, "next": None, "results": [comment]},
+        "text_not_str": {"count": 1, "next": None, "results": [{**comment, "text": None}]},
+        "no_next": {"count": 1, "results": []},
+        "count_disagrees": {"count": 1, "next": None, "results": []},
+    }[shape]
+    error = _real_refuses(case, _real_poster(monkeypatch, {"id": 42}, comments), record_id)
+    assert "inconclusive" in str(error)
+
+
+@pytest.mark.parametrize(
+    "identity", [{"id": 42.5}, {"id": "42"}, {"id": True}, {}, [42], {"id": 0}]
+)
+def test_a_malformed_account_id_through_the_real_adapter_refuses(
+    case: Any, monkeypatch: pytest.MonkeyPatch, identity: Any
+) -> None:
+    """Round 1, B2. The SDK's `int()` read 42.5 as account 42 and the command acknowledged."""
+    record_id = _stuck_comment(case)
+    poster = _real_poster(monkeypatch, identity, {"count": 0, "next": None, "results": []})
+    assert "cannot read the bot account" in str(_real_refuses(case, poster, record_id))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        ["--note", "Inspected", "zq7-SENTINEL"],
+        ["--note", "Inspected", "--zq7-SENTINEL"],
+        ["--note"],
+    ],
+)
+def test_a_command_line_syntax_error_withholds_the_note(capsys: Any, tail: list[str]) -> None:
+    """Round 1, B3. argparse named the unquoted remainder of a note in its error."""
+    from whiskeyjack_bot import cli
+
+    argv = [
+        "tournament",
+        "acknowledge-comment-absence",
+        "--record-id",
+        "01a22db5-5cb0-75b7-817a-f651e90b437a",
+        "--actor",
+        ACK_ACTOR,
+        "--attest-no-comment",
+        *tail,
+    ]
+    with pytest.raises(SystemExit) as raised:
+        cli.main(argv)
+    assert raised.value.code == 2
+    captured = capsys.readouterr()
+    assert "values withheld" in captured.err
+    for value in ("zq7", "SENTINEL", ACK_ACTOR, "01a22db5"):
+        assert value not in captured.err and value not in captured.out
+
+
+def test_another_command_keeps_argparse_s_own_message(capsys: Any) -> None:
+    """The withholding is this subcommand's only, so other errors stay as specific as before."""
+    from whiskeyjack_bot import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["tournament", "status", "--zq7-unknown"])
+    assert "unrecognized arguments: --zq7-unknown" in capsys.readouterr().err

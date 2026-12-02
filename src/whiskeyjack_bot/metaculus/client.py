@@ -269,7 +269,31 @@ class SingleAttemptPoster:
             json={"on_post": post_id, "text": text, "is_private": True, "included_forecast": False},
         )
 
-    def list_my_comments(self, post_id: int, account_id: int) -> list[dict[str, Any]]:
+    def get_current_user_id_exact(self) -> int:
+        """The bot account's id, refused unless the response carries it as an exact int.
+
+        M1-374. ``get_current_user_id`` goes through the SDK, which applies ``int()`` to the
+        payload, so ``{"id": 42.5}`` or ``{"id": "42"}`` reads as account 42. The comment-
+        absence acknowledgement binds an append-only attestation to this account, so it
+        reads the raw payload instead. Same endpoint, same auth, no retry.
+        """
+        data = self._json_request("GET", "users/me")
+        identifier = data.get("id") if isinstance(data, dict) else None
+        if type(identifier) is not int or identifier <= 0:
+            raise PosterContractError("Metaculus account identity is unreadable")
+        return identifier
+
+    def list_my_comments(
+        self, post_id: int, account_id: int, *, require_complete: bool = False
+    ) -> list[dict[str, Any]]:
+        """Every private comment by ``account_id`` on ``post_id``, across pages.
+
+        ``require_complete`` (M1-374) is for a caller that will treat an empty result as
+        proof of absence: a paginated page must carry the ``next`` key, terminal or not, and
+        a page's integer ``count``, where present, must equal what was collected. Without it
+        a page with no ``next`` is read as the last one, which is the recovery path's
+        behaviour and unchanged: there a negative read leaves the record pending.
+        """
         results: list[dict[str, Any]] = []
         offset = 0
         while True:
@@ -289,7 +313,12 @@ class SingleAttemptPoster:
             if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
                 raise PosterContractError("Metaculus comments are unreadable")
             results.extend(page)
+            if require_complete and isinstance(data, dict) and "next" not in data:
+                raise PosterContractError("Metaculus comment listing is incomplete")
             if isinstance(data, dict) and data.get("next") is None:
+                count = data.get("count")
+                if require_complete and type(count) is int and count != len(results):
+                    raise PosterContractError("Metaculus comment listing is incomplete")
                 return results
             if isinstance(data, list) and len(page) < 100:
                 return results

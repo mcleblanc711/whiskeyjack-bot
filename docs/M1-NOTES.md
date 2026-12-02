@@ -18212,3 +18212,60 @@ Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r0.py`.
   the time, measured over 400 draws, so the property is not vacuous.
 - `receipt_missing_reason` is total over JSON and closed.
 - `comment_post_failure` is value-free over arbitrary attribute values.
+
+### Review
+
+**Round 1: CHANGES REQUESTED on `352a78e`.** There were three blockers. Before any fix code,
+each was reproduced by execution through the real `SingleAttemptPoster` with mocked HTTP.
+
+**B1: an incomplete listing acknowledged.** Two cases reproduced:
+- A comment with no `text`: `_matching_comments` reads `str(comment.get("text", ""))`, so
+  `""` never carries the marker.
+- A page `{"count": 1, "results": []}` with no `next`: the listing treats a missing `next` as
+  the last page.
+
+Both appended an acknowledgement. Recovery accepted the same shapes, but there a negative read
+only left the record pending. Here it closes the record for good.
+
+Fix, in two parts:
+- **Poster:** `list_my_comments(..., require_complete=True)` refuses a paginated page without the
+  `next` key, and a terminal page whose integer `count` is not the number collected. Only the
+  acknowledgement passes the flag. **Recovery is unchanged** on purpose: the live comments page
+  shape is not recorded anywhere offline. If a live page lacked `next`, a global change would
+  fail every comment confirmation, and a negative read there only leaves a record pending.
+- **Acknowledgement:** it also refuses a listed item whose `text` is not a `str`. Such a
+  comment cannot be shown not to carry the marker.
+
+**B2: a malformed account id matched.** The SDK's `get_current_user_id` applies `int()`, so
+`{"id": 42.5}` read as 42 and the command acknowledged. Fix: `get_current_user_id_exact()` on
+the poster reads `users/me` through the adapter's own `_json_request` (same auth, no retry). It
+refuses anything but a positive exact `int`. Only the acknowledgement uses it. The worker's own
+account reads are unchanged, for the same reason as B1.
+
+**B3: argparse echoed the note.** An unquoted `--note Inspected the post` printed
+`unrecognized arguments: the post`. Fix: the CLI's parser is a small `_Parser` subclass whose
+`error()` can withhold values. The acknowledge subparser always sets the flag. `main` sets it on
+the top-level parser when the subcommand's name is in argv, because the top-level parser
+reports unrecognized arguments. The message is constant, a usage line plus "values withheld;
+quote a --note that contains spaces", with exit 2. Other commands keep argparse's own message,
+and a test holds that.
+
+**Mutation, round-1 guards: 8 of 8 killed.** The guards:
+- the `next` key
+- the `count` check
+- the text check
+- the exact read and its exact type check
+- passing `require_complete`
+- both withhold flags
+
+Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r1.py`.
+
+**Standing risk, added:** the `count` equality assumes `count` counts the same root comments
+`results` returns under `use_root_comments_pagination`. If the live endpoint counts otherwise,
+the acknowledgement refuses as inconclusive, which is the safe direction. The AC7 live run is
+the check: the bot account has no comments on post 46836, so `count` is 0 there.
+
+**Non-blocking, offered as a backlog candidate:** `worker_lock` lets a raw `OSError` from
+opening or locking the lock file escape to public tournament callers. That is pre-existing
+and shared with `run_once` and `reconcile_restored`.
+

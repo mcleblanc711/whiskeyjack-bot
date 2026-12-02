@@ -10,7 +10,7 @@ import argparse
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final, NoReturn
 
 from whiskeyjack_bot import __version__
 
@@ -32,8 +32,36 @@ if TYPE_CHECKING:
 EXIT_REFUSED = 4
 
 
+# The subcommand whose arguments carry an operator's free-text inspection note (M1-374).
+ACKNOWLEDGE_COMMAND: Final = "acknowledge-comment-absence"
+
+
+class _Parser(argparse.ArgumentParser):
+    """``ArgumentParser`` whose syntax errors can withhold the offending values (M1-374).
+
+    argparse names an unrecognized token in its error -- an unquoted ``--note Inspected
+    the post`` prints ``unrecognized arguments: the post`` -- and that note is free text an
+    operator may write anything into. With ``withhold_values`` set the error says what kind
+    of mistake it was and nothing it was given. Subparsers are built from ``type(parent)``,
+    so the flag can be set on any of them.
+    """
+
+    withhold_values = False
+
+    def error(self, message: str) -> NoReturn:
+        if self.withhold_values:
+            self.print_usage(sys.stderr)
+            self.exit(
+                2,
+                f"{self.prog}: error: invalid arguments (values withheld); "
+                "quote a --note that contains spaces\n",
+            )
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    # Annotated as the base class: subparser actions are invariant in their parser type.
+    parser: argparse.ArgumentParser = _Parser(
         prog="whiskeyjack-bot",
         description=(
             "Metaculus MiniBench forecasting pipeline; primary product is an "
@@ -341,11 +369,13 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         "reconcile-restored",
         "correct-costs",
-        "acknowledge-comment-absence",
+        ACKNOWLEDGE_COMMAND,
     ):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path, default=Path("config.yaml"))
-        if name == "acknowledge-comment-absence":
+        if name == ACKNOWLEDGE_COMMAND:
+            assert isinstance(command, _Parser)
+            command.withhold_values = True
             # M1-374: an operator's attestation that a private comment whose POST left no
             # receipt does not exist on Metaculus. Re-lists before writing; never posts.
             command.add_argument("--record-id", required=True)
@@ -2376,7 +2406,7 @@ def _run_tournament(args: argparse.Namespace) -> int:
                         reconcile_restored(connection, config, build_poster(config)), indent=2
                     )
                 )
-            elif args.tournament_command == "acknowledge-comment-absence":
+            elif args.tournament_command == ACKNOWLEDGE_COMMAND:
                 from whiskeyjack_bot.tournament import acknowledge_comment_absence
 
                 print(
@@ -2570,6 +2600,10 @@ def _run_experiment(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    if ACKNOWLEDGE_COMMAND in tokens and isinstance(parser, _Parser):
+        # An unrecognized token is reported by the top-level parser, not the subcommand's.
+        parser.withhold_values = True
     args = parser.parse_args(argv)
     if args.command is None:
         parser.print_help()

@@ -169,9 +169,17 @@ It refuses, writing nothing, unless all of the following hold:
 - The bot account matches both the intent and the ledger's activation.
 
 Before writing, it re-lists the account's comments on the post. It refuses if any comment
-carries the record's marker, even one that fails the other match checks. It also refuses if
-the re-list fails or returns an unreadable shape, because an inconclusive read is not an
-absence.
+carries the record's marker, even one that fails the other match checks. It also refuses if the re-list cannot establish absence, because an inconclusive read is not
+an absence. That covers four cases:
+- the re-list fails or returns an unreadable shape
+- a page omits `next`
+- a page's `count` disagrees with what was collected
+- a listed comment's text is not readable
+
+The bot account is read exactly, not through the SDK's integer coercion.
+
+A syntax error on this subcommand prints a usage line and withholds the arguments. Quote a
+`--note` that contains spaces.
 
 It does not require an enabled or in-window activation. It records an inspection and neither
 buys nor posts.

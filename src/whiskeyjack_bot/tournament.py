@@ -750,18 +750,25 @@ def acknowledge_comment_absence(
         if type(latest) is not dict or latest.get("account_id") != account_id:
             raise TournamentError("comment intent account does not match the ledger activation")
         try:
-            current = poster.get_current_user_id()
+            # The exact read (round 1): the SDK's `int()` coerces a malformed id to a match.
+            current = poster.get_current_user_id_exact()
         except Exception:
             raise TournamentError("cannot read the bot account; nothing acknowledged") from None
         if type(current) is not int or current != account_id:
             raise TournamentError("the bot account does not match the comment intent")
         try:
-            listing = poster.list_my_comments(post_id, account_id)
+            listing = poster.list_my_comments(post_id, account_id, require_complete=True)
         except Exception:
             raise TournamentError(
                 "comment re-list was inconclusive; nothing acknowledged"
             ) from None
-        if type(listing) is not list or any(type(item) is not dict for item in listing):
+        if (
+            type(listing) is not list
+            or any(type(item) is not dict for item in listing)
+            # Round 1: a comment whose text cannot be read cannot be shown not to carry the
+            # marker, so it is not evidence of absence.
+            or any(type(item.get("text")) is not str for item in listing)
+        ):
             raise TournamentError("comment re-list was inconclusive; nothing acknowledged")
         if _matching_comments(listing, account_id=account_id, post_id=post_id, marker=marker):
             raise TournamentError("a comment carrying the marker exists; nothing acknowledged")
