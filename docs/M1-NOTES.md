@@ -18018,3 +18018,347 @@ the merge (owner, 2026-12-01) rather than fixed on the approved tree:
   `trim`, so the row's acceptance criterion is "the same rule as the reader" for ASCII whitespace
   at least.
 - `append_forecast_version`'s out-of-range `question_id` (from round 1).
+
+## M1-374 — acknowledge a private comment confirmed absent
+
+**What shipped.** `tournament acknowledge-comment-absence --record-id … --actor … --note …
+--attest-no-comment`, backed by `tournament.acknowledge_comment_absence`. It appends one
+`comment_absence_acknowledged` row. `status()` leaves an acknowledged record out of `unresolved`
+and counts it under `comment_absences_acknowledged`. The `run_once` recovery loop skips the
+record before any network call. `complete_comment` returns False for it without a call.
+
+`complete_comment` now records `comment_post_failed`, which carries:
+- `error_type`
+- `cause_type`
+- `http_status`
+
+It also records `comment_receipt_missing`, which carries a `reason` of `not_object`, `no_id` or
+`id_not_int`. `PosterContractError` from `SingleAttemptPoster._json_request` carries
+`cause_type` (the replaced exception's class name) and `http_status` (for an
+`httpx.HTTPStatusError`). Its message is unchanged.
+
+No migration (`tournament_events.kind` has no CHECK), no dependency, no AppConfig field.
+
+The live case: record `01a22db5-5cb0-75b7-817a-f651e90b437a`, question 47094, post 46836. Its
+comment POST failed silently on 2026-11-30 18:27Z. From then, every poll failed both ways:
+- `heartbeat.failures` from the recovery loop
+- `unresolved` from `status()`
+
+The per-question path's "remains unresolved" (`:1444`) was never involved: that path skips any
+record with a `forecast_intent`. So the fix is in the loop and in `status()`, and **both** exits
+are asserted through `cli.main(["tournament", "run-once", …])`, not only through the count.
+
+### Decision — a required `--actor`, not the OS user
+
+The event is a record of who looked at Metaculus. The OS user is whoever ran the command, which
+on this host is always the same service account. The actor is 1–64 printable characters with no
+surrounding space. The note is 1–500 printable characters (one line) and not blank. Neither is
+ever rendered in a refusal, and nor is the record id. Every refusal message is a constant.
+
+### Decision — storage and account checks, not the activation window (owner, 2026-12-02)
+
+`complete_comment` calls `require_activation`; the acknowledgement does not. It records an
+inspection and neither buys nor posts, so it must stay usable after a window closes or a
+config change retires the activation. That is exactly when a stuck record would otherwise
+page with nothing able to clear it.
+
+What it does keep:
+- `check_storage`, so a restored ledger refuses
+- the account binding: the poster's current user must equal both the intent's `account_id` and
+  the latest activation's
+
+### Decision — `complete_comment` returns False for an acknowledged record
+
+True means "comment confirmed" to both callers. Returning it would make
+`comment_completed` disagree with the ledger, which has no `comment_confirmed`. False is the
+truth: no comment was confirmed. The guard sits after the `comment_confirmed` check and before
+`get_current_user_id`, so it makes no call.
+
+Neither caller reaches it:
+- the recovery loop `continue`s first
+- the per-question path skips records with an intent
+
+It is for any future caller, and `test_complete_comment_never_posts_an_acknowledged_record`
+holds it with a poster that fails on any attribute access.
+
+### Decision — AC4 as ledger events, with the poster's cause (owner, 2026-12-02)
+
+AC4 allowed events or log lines. Events are the stricter reading: they are in the ledger, the
+export and the MCP server, and a log rotates. Each event also gets one value-free warning line,
+for the operator tailing the journal.
+
+**`type(exc).__name__` alone would have been useless live.** `_json_request` replaces every
+failure with `PosterContractError` and a constant message, `from None`. So the owner chose to
+attach two value-free attributes to that exception:
+- the replaced exception's class name
+- the status code, when it was an HTTP status error
+
+Neither is content: a class name is code, and a status code says nothing about the body. The
+event reads both only off a `PosterContractError`, and only with exact types; anything else is
+`None`.
+
+### Decision — a `comment_receipt` refuses the acknowledgement (stricter reading)
+
+The AC lists `forecast_confirmed`, an intent, no `comment_confirmed` and no earlier
+acknowledgement. A receipt means the platform answered the POST with a comment id. Absence is
+then contradicted, and the record needs a different repair. The live record has no receipt.
+
+### Decision — exactly one `comment_intent`
+
+`complete_comment` writes at most one. Two cannot occur, and if they did, the acknowledgement
+could not say which it binds to. It binds to the one by `intent_sha256: digest(intent)`, so the
+attestation names the exact intent it closes.
+
+### Decision — a comment carrying the marker refuses even when the matcher would not confirm it
+
+The re-list goes through `_matching_comments` (AC2), unchanged. A second check over the **same
+listing** refuses if any comment's text contains the marker at all. Such a comment can fail a
+match field, for example be public, have a non-int id, or sit on another post. The AC's purpose
+is "can never acknowledge a comment that exists", and that comment exists. This is a superset
+check on the marker, not a second matcher with its own idea of a match: it adds refusals only.
+
+A re-list that raises, returns a non-list, or holds a non-dict refuses as inconclusive (`from
+None`). `_matching_comments` itself would raise `AttributeError` on a non-dict.
+
+### Decision — the worker lock for the whole command, plus a re-read in the write transaction
+
+The worker lock spans the precondition reads, the re-list and the append, so no poll can
+confirm the comment in between. The `storage_transaction` around the append re-reads
+`comment_confirmed` and the earlier acknowledgement anyway, as `Budget.settle_microusd` does,
+and `test_a_comment_confirmed_during_the_re_list_refuses` holds it. With the timer running, the
+command refuses with "a tournament worker is already running", so it is run between polls.
+
+### Deviation — none from the acceptance criteria
+
+The two stricter readings above (receipt, marker presence) add refusals only. The poster's
+`cause_type`/`http_status` goes beyond the AC's letter, by owner decision.
+
+### Rejected — re-posting the comment (owner)
+
+The question closed at 2026-11-30 21:23Z. A comment posted now would misstate when its reasoning
+was written, which is the one thing an attribution record must not do.
+
+### Rejected — editing or deleting the `comment_intent`
+
+The journal is append-only. The intent is the true record that a POST was attempted, and the
+acknowledgement sits beside it.
+
+### Rejected — folding the record into `refused_posts`
+
+That count means the platform refused the **forecast** with a 4xx (M1-365). This is a confirmed
+forecast whose **comment** is absent: a different fact, so it gets its own count.
+
+### Rejected — `require_activation` on the acknowledgement
+
+See the decision above. It would make the command unusable in exactly the states where a stuck
+record matters most.
+
+### Rejected — a second comment matcher
+
+AC2 names `_matching_comments`, and two matchers would drift. The marker-presence check is a
+refusal-only superset over the same listing, not a matcher.
+
+### Deferred (do not read the absence as an omission)
+
+- **Why the 2026-11-30 POST failed.** It left no trace, and nothing can recover it. AC4 makes
+  the next failure diagnosable: the cause class name and the status code are in the ledger.
+- **A page for `comment_post_failed`.** The failed poll already pages. A dedicated push is a
+  separate item if wanted.
+
+### Standing risk — not verifiable offline
+
+The live comments endpoint is exercised only through the fake poster here.
+`list_my_comments`'s own shape checks (`metaculus/client.py`) are what live runs rely on, and
+the acknowledgement adds its own list-of-dicts check on top. The live run (AC7) is the check.
+
+### On the mutation and property pass
+
+**Mutation: 29 of 29 killed**, with `PYTHONDONTWRITEBYTECODE=1` and `__pycache__` cleared per
+mutant. Each precondition was removed in turn, and the two halves of "has intent / has confirmed
+forecast" are separate mutants and separate tests. The full list of mutants:
+
+- the attestation
+- UUID canonicality
+- the actor's bound and strip
+- the note's printability and blank check
+- the worker lock
+- `check_storage`
+- `forecast_confirmed`
+- no intent
+- two intents
+- `comment_confirmed`
+- the receipt
+- a second acknowledgement
+- the intent shape
+- the activation account
+- the poster account
+- the matcher
+- marker presence
+- listing shape
+- the transaction re-read
+- `complete_comment`'s guard
+- the loop skip
+- `status()`'s exclusion
+- both diagnostic appends
+- the `no_id` reason
+- the cause type check
+- the poster's status code
+
+Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r0.py`.
+
+**Property:** `tests/property/test_acknowledgement_properties.py` covers three things.
+- `_acknowledgement_arguments` raises only `TournamentError` and echoes no argument of four or
+  more characters. It accepts exactly the stated rule. The accepting side is drawn about 25% of
+  the time, measured over 400 draws, so the property is not vacuous.
+- `receipt_missing_reason` is total over JSON and closed.
+- `comment_post_failure` is value-free over arbitrary attribute values.
+
+### Review
+
+**Round 1: CHANGES REQUESTED on `352a78e`.** There were three blockers. Before any fix code,
+each was reproduced by execution through the real `SingleAttemptPoster` with mocked HTTP.
+
+**B1: an incomplete listing acknowledged.** Two cases reproduced:
+- A comment with no `text`: `_matching_comments` reads `str(comment.get("text", ""))`, so
+  `""` never carries the marker.
+- A page `{"count": 1, "results": []}` with no `next`: the listing treats a missing `next` as
+  the last page.
+
+Both appended an acknowledgement. Recovery accepted the same shapes, but there a negative read
+only left the record pending. Here it closes the record for good.
+
+Fix, in two parts:
+- **Poster:** `list_my_comments(..., require_complete=True)` refuses a paginated page without the
+  `next` key, and a terminal page whose integer `count` is not the number collected. Only the
+  acknowledgement passes the flag. **Recovery is unchanged** on purpose: the live comments page
+  shape is not recorded anywhere offline. If a live page lacked `next`, a global change would
+  fail every comment confirmation, and a negative read there only leaves a record pending.
+- **Acknowledgement:** it also refuses a listed item whose `text` is not a `str`. Such a
+  comment cannot be shown not to carry the marker.
+
+**B2: a malformed account id matched.** The SDK's `get_current_user_id` applies `int()`, so
+`{"id": 42.5}` read as 42 and the command acknowledged. Fix: `get_current_user_id_exact()` on
+the poster reads `users/me` through the adapter's own `_json_request` (same auth, no retry). It
+refuses anything but a positive exact `int`. Only the acknowledgement uses it. The worker's own
+account reads are unchanged, for the same reason as B1.
+
+**B3: argparse echoed the note.** An unquoted `--note Inspected the post` printed
+`unrecognized arguments: the post`. Fix: the CLI's parser is a small `_Parser` subclass whose
+`error()` can withhold values. The acknowledge subparser always sets the flag. `main` sets it on
+the top-level parser when the subcommand's name is in argv, because the top-level parser
+reports unrecognized arguments. The message is constant, a usage line plus "values withheld;
+quote a --note that contains spaces", with exit 2. Other commands keep argparse's own message,
+and a test holds that.
+
+**Mutation, round-1 guards: 8 of 8 killed.** The guards:
+- the `next` key
+- the `count` check
+- the text check
+- the exact read and its exact type check
+- passing `require_complete`
+- both withhold flags
+
+Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r1.py`.
+
+**Standing risk, added:** the `count` equality assumes `count` counts the same root comments
+`results` returns under `use_root_comments_pagination`. If the live endpoint counts otherwise,
+the acknowledgement refuses as inconclusive, which is the safe direction. The AC7 live run is
+the check: the bot account has no comments on post 46836, so `count` is 0 there.
+
+**Non-blocking, offered as a backlog candidate:** `worker_lock` lets a raw `OSError` from
+opening or locking the lock file escape to public tournament callers. That is pre-existing
+and shared with `run_once` and `reconcile_restored`.
+
+**Round 2: CHANGES REQUESTED on `a9db79d`** (`--previous-reviewed 352a78e`). B2 is closed. Two
+blockers remained, and both were reproduced at `a9db79d` before any fix.
+
+**B1 (still open): pagination metadata.** Two shapes still acknowledged:
+- `{"count": "1", "next": null, "results": []}`. The strict check read only an int `count`,
+  so a string was ignored.
+- A first page saying `count: 2` with one comment and a `next`, then a terminal page with no
+  `count`. The adapter steps `offset` by 100, so a server paging by one hides the rest, and
+  the terminal page's missing count erased the evidence.
+
+Fix, in strict mode only:
+- A supplied `count` must be an exact `int`.
+- The first `count` seen is kept, and every later page's must agree with it.
+- At the end, the kept count must equal what was collected.
+
+A separate `count < 0` clause was written and then removed: a mutation survived it, because a
+negative count can never equal the number collected, so the end check already refuses it.
+Recovery's default read is unchanged, and a test asserts that against the same pages.
+
+**B3 (still open): the public parser, and a false positive.** Two problems:
+- `build_parser().parse_args(...)`, which the runbook test walks, still echoed the token.
+  Only `main` set the top-level flag.
+- `main` decided by matching raw argv, so `tournament status --config
+  acknowledge-comment-absence --typo` got the quoting advice.
+
+Fix: `_Parser.parse_args` parses known arguments first and decides from the **parsed**
+subcommand (`tournament_command`). The argv match in `main` is gone. `parse_args` carries one
+`# type: ignore[override]`, because typeshed declares it as overloads and the override is a
+single signature.
+
+**Mutation, round-2 guards: 4 of 4 killed**, after removing the equivalent `count < 0` mutant.
+The guards:
+- `count` type
+- page-to-page agreement
+- the kept count at the end
+- the parsed-subcommand branch
+
+Script: `~/wj-prompts/wave27/m1-374-drafts/mutate_r2.py`.
+
+`test_sdk_contract`'s reach gate flagged the new `getattr(parsed, "tournament_command", None)`.
+It gets a "not third party" row: the Namespace comes from this module's own parser, and the
+default covers every non-`tournament` command. The scanner was not routed around.
+
+**Round 3: CHANGES REQUESTED on `827c6c6`** (`--previous-reviewed a9db79d`). B2 and B3 are
+closed.
+
+B1 stayed open on one combination: a counted dict page, then a terminal **bare array**. The
+bare-array return skipped the kept-count check, so a listing that declared two results and
+supplied one acknowledged. It was reproduced with a poster-level test, which failed before the
+fix and stands as this guard's mutation evidence.
+
+Fix: one `terminal` condition covers both shapes, and the strict kept-count check runs before
+the single return. The default read is unchanged. The real-adapter refusal test gains the
+mixed-shape case.
+
+**Round 4: CHANGES REQUESTED on `ea33094`** (`--previous-reviewed 827c6c6`). B1, B2 and B3 are
+closed for every case reported so far.
+
+One new case of the same blocker: with **no `count` on any page** and a server page size below
+the requested 100, the adapter stepped `offset` by 100. It skipped offsets 1–99 and read the
+empty page at 100 as the end. The reviewer's marker comment sat at offset 1, and the command
+acknowledged.
+
+It was reproduced with a poster-level test, which records the offsets requested: `[0, 100]`
+before the fix, `[0, 1]` after.
+
+Fix, in strict mode only:
+- The next offset is the number of results collected so far, so nothing a smaller page left
+  over is skipped.
+- A non-terminal page with no results refuses, because it cannot advance.
+
+This was chosen over parsing the offset out of the `next` URL. It needs no reading of a
+provider-supplied URL, and it is correct for any page size. The default read keeps its fixed
+step of 100, which a test asserts.
+
+The real-adapter test gains `small_pages_no_count`. It now refuses with "a comment carrying
+the marker exists", because the marker page is actually read.
+
+**Round 5: APPROVE on `5b71aec`** (`--previous-reviewed ea33094`). B1, B2 and B3 are all
+closed, the reviewer replaying the short-page case against both revisions (`[0, 100]` before,
+`[0, 1]` after). There are no new blockers.
+
+The one non-blocking item, repeated from round 1, is to sanitize `worker_lock`'s raw `OSError`.
+That behaviour is pre-existing and shared with `run_once` and `reconcile_restored`, and it is
+offered to the owner as a backlog row rather than fixed on the approved tree.
+
+Five rounds. Every blocker after round 1 was a further shape of one finding: the
+acknowledgement turns a negative listing read, which recovery only ever treated as "still
+pending", into a permanent record. Each round found a different way a listing could look
+complete without being complete. The lesson for the next item that turns an absence into a
+record: specify completeness of the read up front, covering the count, its consistency across
+pages, both terminal shapes, and progress by what was received. Do not lean on the matcher.
+

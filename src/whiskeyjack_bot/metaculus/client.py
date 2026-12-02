@@ -80,7 +80,26 @@ class PosterContractError(Exception):
 
     Same hygiene rule as the rest of the package: the message names only this module's own
     expectations about the dependency, never a value.
+
+    Also raised by :meth:`SingleAttemptPoster._json_request` for any failed request, and
+    there it carries two value-free attributes (M1-374): ``cause_type``, the class name of
+    the exception it replaced, and ``http_status``, the response's status code when that
+    exception was an HTTP status error. A class name is code, not content, and a status
+    code is the one number of a response that says nothing about its body. Before these,
+    every failed comment POST on live read as the same constant -- record ``01a22db5`` on
+    question 47094 failed on 2026-11-30 and nothing in the ledger or the log says how.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause_type: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.cause_type = cause_type
+        self.http_status = http_status
 
 
 # The undecorated function `@retry_with_exponential_backoff()` wrapped. `functools.wraps`
@@ -230,9 +249,17 @@ class SingleAttemptPoster:
                 )
                 response.raise_for_status()
                 return response.json()
-        except Exception:
+        except Exception as exc:
+            # M1-374: the cause's class name and, for a status error, the status code --
+            # never its text, which can carry the response body or the request URL.
+            status: int | None = None
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = exc.response.status_code
+                status = code if type(code) is int else None
             raise PosterContractError(
-                "Metaculus request failed; outcome may be uncertain"
+                "Metaculus request failed; outcome may be uncertain",
+                cause_type=type(exc).__name__,
+                http_status=status,
             ) from None
 
     def create_private_comment(self, post_id: int, text: str) -> object:
@@ -242,9 +269,38 @@ class SingleAttemptPoster:
             json={"on_post": post_id, "text": text, "is_private": True, "included_forecast": False},
         )
 
-    def list_my_comments(self, post_id: int, account_id: int) -> list[dict[str, Any]]:
+    def get_current_user_id_exact(self) -> int:
+        """The bot account's id, refused unless the response carries it as an exact int.
+
+        M1-374. ``get_current_user_id`` goes through the SDK, which applies ``int()`` to the
+        payload, so ``{"id": 42.5}`` or ``{"id": "42"}`` reads as account 42. The comment-
+        absence acknowledgement binds an append-only attestation to this account, so it
+        reads the raw payload instead. Same endpoint, same auth, no retry.
+        """
+        data = self._json_request("GET", "users/me")
+        identifier = data.get("id") if isinstance(data, dict) else None
+        if type(identifier) is not int or identifier <= 0:
+            raise PosterContractError("Metaculus account identity is unreadable")
+        return identifier
+
+    def list_my_comments(
+        self, post_id: int, account_id: int, *, require_complete: bool = False
+    ) -> list[dict[str, Any]]:
+        """Every private comment by ``account_id`` on ``post_id``, across pages.
+
+        ``require_complete`` (M1-374) is for a caller that will treat an empty result as
+        proof of absence. Every paginated page must carry the ``next`` key, terminal or not.
+        A ``count``, where a page supplies one, must be an int and agree with
+        every other page's. The first one seen is kept, so a later page that omits it cannot
+        discard it, and at the end it must equal what was collected. Without the flag a page
+        with no ``next`` is read as the last one, which is the recovery path's behaviour and
+        unchanged: there a negative read leaves the record pending. In strict mode the next
+        offset is the number of results collected so far, so a server whose pages are smaller
+        than the requested 100 is read in full, and a non-terminal empty page refuses.
+        """
         results: list[dict[str, Any]] = []
         offset = 0
+        expected: int | None = None
         while True:
             data = self._json_request(
                 "GET",
@@ -262,11 +318,36 @@ class SingleAttemptPoster:
             if not isinstance(page, list) or any(not isinstance(item, dict) for item in page):
                 raise PosterContractError("Metaculus comments are unreadable")
             results.extend(page)
-            if isinstance(data, dict) and data.get("next") is None:
+            if require_complete and isinstance(data, dict):
+                if "next" not in data:
+                    raise PosterContractError("Metaculus comment listing is incomplete")
+                if "count" in data:
+                    count = data["count"]
+                    # A negative count needs no clause: it can never equal what was collected.
+                    if type(count) is not int:
+                        raise PosterContractError("Metaculus comment listing is incomplete")
+                    if expected is not None and count != expected:
+                        raise PosterContractError("Metaculus comment listing is incomplete")
+                    expected = count
+            terminal = (isinstance(data, dict) and data.get("next") is None) or (
+                isinstance(data, list) and len(page) < 100
+            )
+            if terminal:
+                # Round 3: one check before either terminal return, so a page in the other
+                # shape (a bare array after a counted page) cannot skip the kept count.
+                if require_complete and expected is not None and expected != len(results):
+                    raise PosterContractError("Metaculus comment listing is incomplete")
                 return results
-            if isinstance(data, list) and len(page) < 100:
-                return results
-            offset += 100
+            if require_complete:
+                # Round 4: step by what the pages actually held, not by the requested 100. A
+                # server with smaller pages would otherwise have its later results skipped,
+                # and with no `count` nothing would show it. A page that says there is more
+                # but holds nothing cannot advance, so it is not evidence of anything.
+                if not page:
+                    raise PosterContractError("Metaculus comment listing is incomplete")
+                offset = len(results)
+            else:
+                offset += 100
             if offset >= 10000:
                 raise PosterContractError("Metaculus comment pagination exceeded its bound")
 

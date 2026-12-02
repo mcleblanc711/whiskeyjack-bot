@@ -10,7 +10,7 @@ import argparse
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final, NoReturn
 
 from whiskeyjack_bot import __version__
 
@@ -32,8 +32,54 @@ if TYPE_CHECKING:
 EXIT_REFUSED = 4
 
 
+# The subcommand whose arguments carry an operator's free-text inspection note (M1-374).
+ACKNOWLEDGE_COMMAND: Final = "acknowledge-comment-absence"
+
+
+class _Parser(argparse.ArgumentParser):
+    """``ArgumentParser`` whose syntax errors can withhold the offending values (M1-374).
+
+    argparse names an unrecognized token in its error -- an unquoted ``--note Inspected
+    the post`` prints ``unrecognized arguments: the post`` -- and that note is free text an
+    operator may write anything into. With ``withhold_values`` set the error says what kind
+    of mistake it was and nothing it was given. Subparsers are built from ``type(parent)``,
+    so the flag can be set on any of them.
+
+    Unrecognized arguments are reported by the *top-level* parser, after the subcommand has
+    parsed, so :meth:`parse_args` decides there from the parsed subcommand (round 2) --
+    never from matching raw argv, where a config path that happens to equal the command's
+    name would switch the message for an unrelated command.
+    """
+
+    withhold_values = False
+
+    def parse_args(  # type: ignore[override]
+        self, args: Sequence[str] | None = None, namespace: argparse.Namespace | None = None
+    ) -> argparse.Namespace:
+        parsed, extras = self.parse_known_args(args, namespace)
+        if extras:
+            if getattr(parsed, "tournament_command", None) == ACKNOWLEDGE_COMMAND:
+                self._withheld()
+            self.error("unrecognized arguments: " + " ".join(extras))
+        return parsed
+
+    def _withheld(self) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(
+            2,
+            f"{self.prog}: error: invalid arguments (values withheld); "
+            "quote a --note that contains spaces\n",
+        )
+
+    def error(self, message: str) -> NoReturn:
+        if self.withhold_values:
+            self._withheld()
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    # Annotated as the base class: subparser actions are invariant in their parser type.
+    parser: argparse.ArgumentParser = _Parser(
         prog="whiskeyjack-bot",
         description=(
             "Metaculus MiniBench forecasting pipeline; primary product is an "
@@ -334,9 +380,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     tournament = subparsers.add_parser("tournament", help="activated tournament operation")
     commands = tournament.add_subparsers(dest="tournament_command", required=True)
-    for name in ("run-once", "enable", "disable", "status", "reconcile-restored", "correct-costs"):
+    for name in (
+        "run-once",
+        "enable",
+        "disable",
+        "status",
+        "reconcile-restored",
+        "correct-costs",
+        ACKNOWLEDGE_COMMAND,
+    ):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path, default=Path("config.yaml"))
+        if name == ACKNOWLEDGE_COMMAND:
+            assert isinstance(command, _Parser)
+            command.withhold_values = True
+            # M1-374: an operator's attestation that a private comment whose POST left no
+            # receipt does not exist on Metaculus. Re-lists before writing; never posts.
+            command.add_argument("--record-id", required=True)
+            command.add_argument(
+                "--actor", required=True, help="who inspected Metaculus (recorded in the event)"
+            )
+            command.add_argument(
+                "--note", required=True, help="a short note on the inspection (recorded)"
+            )
+            command.add_argument(
+                "--attest-no-comment",
+                action="store_true",
+                help="attest that Metaculus was inspected as the bot account and no comment "
+                "carrying the record's marker exists; the command refuses without it",
+            )
         if name == "correct-costs":
             # M1-348: dry run by default, and a dry run opens the ledger read-only.
             command.add_argument(
@@ -2350,6 +2422,23 @@ def _run_tournament(args: argparse.Namespace) -> int:
                 print(
                     json.dumps(
                         reconcile_restored(connection, config, build_poster(config)), indent=2
+                    )
+                )
+            elif args.tournament_command == ACKNOWLEDGE_COMMAND:
+                from whiskeyjack_bot.tournament import acknowledge_comment_absence
+
+                print(
+                    json.dumps(
+                        acknowledge_comment_absence(
+                            connection,
+                            config,
+                            build_poster(config),
+                            args.record_id,
+                            actor=args.actor,
+                            note=args.note,
+                            attested=args.attest_no_comment,
+                        ),
+                        indent=2,
                     )
                 )
             elif args.tournament_command == "status":

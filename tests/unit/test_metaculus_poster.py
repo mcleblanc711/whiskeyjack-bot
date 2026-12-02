@@ -531,3 +531,231 @@ def test_the_provider_response_filter_closes_the_module_not_the_message(
     )
     assert ProviderResponseTextFilter().filter(untouched) is True
     assert untouched.getMessage() == "a whiskeyjack message survives"
+
+
+# ── M1-374: a failed request keeps a value-free cause ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "outcome,cause,status",
+    [
+        (503, "HTTPStatusError", 503),
+        (400, "HTTPStatusError", 400),
+        ("transport", "ConnectError", None),
+        ("json", "JSONDecodeError", None),
+    ],
+)
+def test_a_failed_request_carries_its_cause_type_and_status_only(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, outcome: Any, cause: str, status: Any
+) -> None:
+    """The live comment POST failed on 2026-11-30 and every failure read as one constant.
+
+    The cause's class name and status code are kept; the message stays the constant, and
+    the response body (which can echo the comment) appears nowhere on the exception.
+    """
+    import httpx
+
+    body = b'{"detail": "zq7 response body"}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if outcome == "transport":
+            raise httpx.ConnectError("zq7 connect detail", request=request)
+        if outcome == "json":
+            return httpx.Response(200, content=b"zq7 not json")
+        return httpx.Response(outcome, content=body)
+
+    real_client = httpx.Client
+
+    def mocked(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mocked)
+    with pytest.raises(PosterContractError) as raised:
+        SingleAttemptPoster(client).create_private_comment(1, "comment text zq7")
+    error = raised.value
+    assert str(error) == "Metaculus request failed; outcome may be uncertain"
+    assert error.cause_type == cause
+    assert error.http_status == status
+    assert error.__cause__ is None and error.__suppress_context__
+    assert "zq7" not in repr(vars(error)) and "zq7" not in repr(error.args)
+
+
+def _serving(monkeypatch: pytest.MonkeyPatch, body: Any) -> list[Any]:
+    import httpx
+
+    seen: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+
+    def mocked(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", mocked)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"count": 1, "results": []},
+        {"results": []},
+        {"count": 1, "next": None, "results": []},
+        {"count": "0", "next": None, "results": []},
+        {"count": None, "next": None, "results": []},
+        {"count": True, "next": None, "results": [{"id": 1}]},
+        {"count": -1, "next": None, "results": []},
+    ],
+)
+def test_a_complete_listing_refuses_an_unterminated_or_short_page(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    """M1-374 round 1: an empty result is proof of absence only from a page that says so."""
+    _serving(monkeypatch, body)
+    with pytest.raises(PosterContractError, match="incomplete"):
+        SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"count": 1, "results": []}, {"results": []}, {"count": 1, "next": None, "results": []}],
+)
+def test_the_recovery_listing_is_unchanged(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    """Without the flag the same pages read as before: recovery's negative read only pends."""
+    _serving(monkeypatch, body)
+    assert SingleAttemptPoster(client).list_my_comments(1, 42) == []
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"count": 0, "next": None, "previous": None, "results": []}, []),
+        ([{"id": 1, "text": "x"}], [{"id": 1, "text": "x"}]),
+    ],
+)
+def test_a_complete_listing_accepts_a_terminated_page_and_a_short_bare_list(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any, expected: Any
+) -> None:
+    _serving(monkeypatch, body)
+    assert SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True) == expected
+
+
+@pytest.mark.parametrize("body", [{"id": 42.5}, {"id": "42"}, {"id": True}, {"id": -1}, {}, [42]])
+def test_the_exact_account_read_refuses_anything_but_a_positive_int(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, body: Any
+) -> None:
+    _serving(monkeypatch, body)
+    with pytest.raises(PosterContractError, match="account identity is unreadable"):
+        SingleAttemptPoster(client).get_current_user_id_exact()
+
+
+def test_the_exact_account_read_returns_the_id_from_users_me(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _serving(monkeypatch, {"id": 42})
+    assert SingleAttemptPoster(client).get_current_user_id_exact() == 42
+    assert seen[0].method == "GET" and seen[0].url.path.endswith("/users/me")
+
+
+@pytest.mark.parametrize("last", [{}, {"count": 1}, {"count": 3}, "bare"])
+def test_a_complete_listing_keeps_the_first_count_across_pages(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch, last: Any
+) -> None:
+    """M1-374 round 2: a later page that drops or changes `count` cannot discard it.
+
+    Round 3: nor can a terminal page in the other shape the adapter reads, a bare array.
+    """
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body: Any
+        if request.url.params["offset"] == "0":
+            body = {"count": 2, "next": "more", "results": [{"id": 1}]}
+        elif last == "bare":
+            body = []
+        else:
+            body = {"next": None, "results": [], **last}
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    poster = SingleAttemptPoster(client)
+    with pytest.raises(PosterContractError, match="incomplete"):
+        poster.list_my_comments(1, 42, require_complete=True)
+    assert poster.list_my_comments(1, 42) == [{"id": 1}], "recovery's read is unchanged"
+
+
+def test_a_complete_listing_accepts_two_consistent_pages(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        first = request.url.params["offset"] == "0"
+        body = {
+            "count": 2,
+            "next": "more" if first else None,
+            "results": [{"id": 1 if first else 2}],
+        }
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    assert SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True) == [
+        {"id": 1},
+        {"id": 2},
+    ]
+
+
+def test_a_complete_listing_steps_by_what_each_page_returned(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M1-374 round 4: a server whose pages are smaller than the requested 100.
+
+    With no `count` anywhere, stepping by 100 skipped offsets 1-99 and read the empty page at
+    100 as the end. In strict mode the next offset is how many results have been collected,
+    so nothing a continuation advertised is skipped. The default read keeps its fixed step.
+    """
+    import httpx
+
+    seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        seen.append(offset)
+        body: dict[str, Any]
+        if offset == 0:
+            body = {"next": "more?limit=1&offset=1", "results": [{"id": 1}]}
+        elif offset == 1:
+            body = {"next": None, "results": [{"id": 2}]}
+        else:
+            body = {"next": None, "results": []}
+        return httpx.Response(200, content=json.dumps(body).encode())
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    poster = SingleAttemptPoster(client)
+    assert poster.list_my_comments(1, 42, require_complete=True) == [{"id": 1}, {"id": 2}]
+    assert seen == [0, 1]
+    seen.clear()
+    assert poster.list_my_comments(1, 42) == [{"id": 1}], "recovery's read is unchanged"
+    assert seen == [0, 100]
+
+
+def test_a_complete_listing_refuses_an_empty_page_that_says_there_is_more(
+    client: MetaculusClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _serving(monkeypatch, {"next": "more", "results": []})
+    with pytest.raises(PosterContractError, match="incomplete"):
+        SingleAttemptPoster(client).list_my_comments(1, 42, require_complete=True)

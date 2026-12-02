@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from whiskeyjack_bot.approval import approve
 from whiskeyjack_bot.config import AppConfig
@@ -21,7 +21,11 @@ from whiskeyjack_bot.forecast.record import record_sha256
 from whiskeyjack_bot.forecast.replay import replay_forecast
 from whiskeyjack_bot.forecast.store import read_forecast_record
 from whiskeyjack_bot.lifecycle import PreForecastFailureCode, current_status
-from whiskeyjack_bot.metaculus.client import SingleAttemptPoster, build_client
+from whiskeyjack_bot.metaculus.client import (
+    PosterContractError,
+    SingleAttemptPoster,
+    build_client,
+)
 from whiskeyjack_bot.metaculus.snapshots import save_snapshot
 from whiskeyjack_bot.notify import build_notifier, describe, emit, notifier_context
 from whiskeyjack_bot.pipeline_live import (
@@ -58,6 +62,8 @@ from whiskeyjack_bot.tournament_state import (
     TournamentError,
     append,
     budget_context,
+    check_storage,
+    digest,
     events,
     question_fingerprint,
     require_activation,
@@ -68,6 +74,7 @@ from whiskeyjack_bot.tournament_state import (
     series_disabled,
     series_of,
     series_spending,
+    storage_transaction,
     witness,
 )
 
@@ -602,6 +609,205 @@ def _matching_comments(
     return matches
 
 
+# The journal kind an operator's attestation is recorded under (M1-374).
+COMMENT_ABSENCE_ACKNOWLEDGED: Final = "comment_absence_acknowledged"
+# What the operator attested to, stored as a constant so the row says it without prose.
+ABSENCE_ATTESTATION: Final = "metaculus_inspected_no_marker_comment"
+MAX_ACTOR_LENGTH: Final = 64
+MAX_NOTE_LENGTH: Final = 500
+
+ReceiptMissingReason = Literal["not_object", "no_id", "id_not_int"]
+
+
+def receipt_missing_reason(response: object) -> ReceiptMissingReason:
+    """Which way a comment POST's response failed to carry an int id (M1-374).
+
+    A closed vocabulary over the response's shape, so the row is value-free by construction.
+    Total: it never raises, whatever the response is.
+    """
+    if not isinstance(response, dict):
+        return "not_object"
+    if "id" not in response:
+        return "no_id"
+    return "id_not_int"
+
+
+def comment_post_failure(exc: BaseException) -> dict[str, Any]:
+    """The value-free record of a failed comment POST (M1-374).
+
+    ``error_type`` is the class name. ``cause_type``/``http_status`` come only from a
+    :class:`PosterContractError` and only with their exact types, otherwise None: the live
+    poster replaces every failure with that one class, so without its cause the row would
+    say the same thing about every failure.
+    """
+    # Plain attribute reads: this package's own class, which sets both in `__init__`.
+    cause = exc.cause_type if isinstance(exc, PosterContractError) else None
+    status = exc.http_status if isinstance(exc, PosterContractError) else None
+    return {
+        "error_type": type(exc).__name__,
+        "cause_type": cause if type(cause) is str else None,
+        "http_status": status if type(status) is int else None,
+    }
+
+
+def _acknowledgement_arguments(
+    record_id: object, actor: object, note: object, attested: object
+) -> None:
+    """Refuse an acknowledgement's operator arguments before anything is read (M1-374).
+
+    Every message is a constant: no argument is echoed, because the note is free text and
+    an operator may paste anything into it.
+    """
+    if attested is not True:
+        raise TournamentError(
+            "acknowledging an absent comment requires --attest-no-comment: inspect Metaculus "
+            "as the bot account first"
+        )
+    canonical_id = False
+    if type(record_id) is str:
+        try:
+            canonical_id = str(UUID(record_id)) == record_id
+        except ValueError:
+            canonical_id = False
+    if not canonical_id:
+        raise TournamentError("record id must be a canonical lowercase hyphenated UUID")
+    if (
+        type(actor) is not str
+        or not 0 < len(actor) <= MAX_ACTOR_LENGTH
+        or not actor.isprintable()
+        or actor.strip() != actor
+    ):
+        raise TournamentError(
+            f"actor must be 1-{MAX_ACTOR_LENGTH} printable characters with no surrounding space"
+        )
+    if (
+        type(note) is not str
+        or not 0 < len(note) <= MAX_NOTE_LENGTH
+        or not note.isprintable()
+        or not note.strip()
+    ):
+        raise TournamentError(f"note must be 1-{MAX_NOTE_LENGTH} printable characters")
+
+
+def acknowledge_comment_absence(
+    conn: sqlite3.Connection,
+    config: AppConfig,
+    poster: Any,
+    record_id: str,
+    *,
+    actor: str,
+    note: str,
+    attested: bool,
+) -> dict[str, Any]:
+    """Record an operator's attestation that a record's private comment does not exist.
+
+    M1-374. For a record whose comment POST failed with no receipt, so that no read can
+    ever close its intent: the recovery pass refuses to re-post (an absent read does not
+    prove the POST failed) and the record stays unresolved, failing every poll. Appends one
+    ``comment_absence_acknowledged`` row and edits nothing. Never posts.
+
+    Under the worker lock, so no poll runs between the checks and the write. The account's
+    comments are re-listed through :func:`_matching_comments` **after** the precondition
+    reads and before the append, and any comment carrying the record's marker refuses: this
+    can never acknowledge a comment that exists. A re-list that fails or returns an
+    unreadable shape refuses too, because an inconclusive read is not an absence.
+
+    Not gated on the activation window (owner decision): this records an inspection, it
+    neither buys nor posts, and it must stay usable after a window closes. The storage
+    check and the account binding still apply.
+    """
+    _acknowledgement_arguments(record_id, actor, note, attested)
+    with worker_lock(config.storage.sqlite_path.with_suffix(".worker.lock")):
+        check_storage(conn, config.storage.artifact_root)
+        if not events(conn, "forecast_confirmed", record_id):
+            raise TournamentError("no confirmed forecast for this record; nothing acknowledged")
+        intents = events(conn, "comment_intent", record_id)
+        if not intents:
+            raise TournamentError("no comment intent for this record; nothing acknowledged")
+        if len(intents) != 1:
+            raise TournamentError("more than one comment intent requires operator reconciliation")
+        if events(conn, "comment_confirmed", record_id):
+            raise TournamentError("the comment is already confirmed; nothing acknowledged")
+        if events(conn, "comment_receipt", record_id):
+            raise TournamentError(
+                "the platform returned a comment id for this record; absence is contradicted"
+            )
+        if events(conn, COMMENT_ABSENCE_ACKNOWLEDGED, record_id):
+            raise TournamentError("the comment absence is already acknowledged")
+        intent = intents[0]
+        marker = f"[whiskeyjack:{record_id}]"
+        if (
+            type(intent) is not dict
+            or type(intent.get("account_id")) is not int
+            or type(intent.get("post_id")) is not int
+            or intent.get("marker") != marker
+        ):
+            raise StorageFailure("cannot read comment intent")
+        account_id: int = intent["account_id"]
+        post_id: int = intent["post_id"]
+        activations = events(conn, "activation", "account")
+        latest = activations[-1] if activations else None
+        if type(latest) is not dict or latest.get("account_id") != account_id:
+            raise TournamentError("comment intent account does not match the ledger activation")
+        try:
+            # The exact read (round 1): the SDK's `int()` coerces a malformed id to a match.
+            current = poster.get_current_user_id_exact()
+        except Exception:
+            raise TournamentError("cannot read the bot account; nothing acknowledged") from None
+        if type(current) is not int or current != account_id:
+            raise TournamentError("the bot account does not match the comment intent")
+        try:
+            listing = poster.list_my_comments(post_id, account_id, require_complete=True)
+        except Exception:
+            raise TournamentError(
+                "comment re-list was inconclusive; nothing acknowledged"
+            ) from None
+        if (
+            type(listing) is not list
+            or any(type(item) is not dict for item in listing)
+            # Round 1: a comment whose text cannot be read cannot be shown not to carry the
+            # marker, so it is not evidence of absence.
+            or any(type(item.get("text")) is not str for item in listing)
+        ):
+            raise TournamentError("comment re-list was inconclusive; nothing acknowledged")
+        if _matching_comments(listing, account_id=account_id, post_id=post_id, marker=marker):
+            raise TournamentError("a comment carrying the marker exists; nothing acknowledged")
+        if any(marker in str(item.get("text", "")) for item in listing):
+            # Stricter than the matcher: a comment carrying the marker that fails another
+            # field (privacy, author, post, an id that is not an int) still exists.
+            raise TournamentError(
+                "a comment carrying the marker was listed but could not be verified; "
+                "nothing acknowledged"
+            )
+        with storage_transaction(conn):
+            if events(conn, "comment_confirmed", record_id) or events(
+                conn, COMMENT_ABSENCE_ACKNOWLEDGED, record_id
+            ):
+                raise TournamentError("the record changed during acknowledgement; nothing written")
+            event_id = append(
+                conn,
+                COMMENT_ABSENCE_ACKNOWLEDGED,
+                record_id,
+                {
+                    "actor": actor,
+                    "at": utcnow().isoformat(),
+                    "attestation": ABSENCE_ATTESTATION,
+                    "marker": marker,
+                    "account_id": account_id,
+                    "post_id": post_id,
+                    "note": note,
+                    "intent_sha256": digest(intent),
+                    "comments_listed": len(listing),
+                },
+            )
+    return {
+        "acknowledged": True,
+        "record_id": record_id,
+        "post_id": post_id,
+        "event_id": event_id,
+    }
+
+
 def complete_comment(
     conn: sqlite3.Connection,
     config: AppConfig,
@@ -614,6 +820,12 @@ def complete_comment(
         return False
     if events(conn, "comment_confirmed", record_id):
         return True
+    if events(conn, COMMENT_ABSENCE_ACKNOWLEDGED, record_id):
+        # M1-374: an operator inspected Metaculus and recorded that this comment does not
+        # exist. Never posted again, and no call is made at all. False, not True: True is
+        # "comment confirmed" to every caller, and nothing confirmed one. `run_once` skips
+        # the record before it gets here; this guard is for any other caller.
+        return False
     record = read_forecast_record(conn, record_id)
     account = poster.get_current_user_id()
     require_activation(conn, config, account_id=account, project_id=record.tournament_id)
@@ -659,10 +871,32 @@ def complete_comment(
     append(conn, "comment_intent", record_id, intent)
     try:
         response = poster.create_private_comment(record.post_id, text)
-    except Exception:
+    except Exception as exc:
+        # M1-374: the type and, from the live poster, its value-free cause -- never the
+        # exception text, the response body or the comment. Before this the failure on
+        # 2026-11-30 (question 47094) returned here and left no trace at all.
+        failure = comment_post_failure(exc)
+        append(conn, "comment_post_failed", record_id, {**failure, "at": utcnow().isoformat()})
+        _LOGGER.warning(
+            "private comment post failed: %s (cause %s, status %s)",
+            failure["error_type"],
+            failure["cause_type"],
+            failure["http_status"],
+        )
         return False
     if isinstance(response, dict) and type(response.get("id")) is int:
         append(conn, "comment_receipt", record_id, {"comment_id": response["id"]})
+    else:
+        # M1-374: a response without an int id is recorded as which of three shapes it
+        # was, never as the response. The verified read below still decides the outcome.
+        reason = receipt_missing_reason(response)
+        append(
+            conn,
+            "comment_receipt_missing",
+            record_id,
+            {"reason": reason, "at": utcnow().isoformat()},
+        )
+        _LOGGER.warning("private comment response carried no comment id: %s", reason)
     # Success is exclusively the verified read, never a 2xx or printed message.
     return complete_comment(conn, config, poster, record_id)
 
@@ -762,11 +996,20 @@ def status(conn: sqlite3.Connection, config: AppConfig) -> dict[str, Any]:
         "WHERE kind IN ('forecast_intent','comment_intent') "
         "AND NOT EXISTS (SELECT 1 FROM tournament_events c "
         "WHERE c.scope=i.scope AND c.kind='comment_confirmed') "
+        # M1-374: an acknowledged absence is not unresolved either, for the reason above.
+        "AND NOT EXISTS (SELECT 1 FROM tournament_events a "
+        "WHERE a.scope=i.scope AND a.kind='comment_absence_acknowledged') "
         f"AND NOT {refused}"
     ).fetchone()[0]
     data["refused_posts"] = conn.execute(
         f"SELECT count(DISTINCT scope) FROM tournament_events i "
         f"WHERE kind='forecast_intent' AND {refused}"
+    ).fetchone()[0]
+    # M1-374: comments an operator attested do not exist, after a POST that left no receipt.
+    # The standing count, like `refused_posts`: out of `unresolved`, never out of sight.
+    data["comment_absences_acknowledged"] = conn.execute(
+        "SELECT count(DISTINCT scope) FROM tournament_events "
+        "WHERE kind='comment_absence_acknowledged'"
     ).fetchone()[0]
     data["restored_question_holds"] = conn.execute(
         "SELECT count(DISTINCT scope) FROM tournament_events WHERE kind='restored_question_hold'"
@@ -1089,6 +1332,10 @@ def run_once(
         ).fetchall()
         for row in pending:
             if events(conn, "comment_confirmed", row[0]):
+                continue
+            if events(conn, COMMENT_ABSENCE_ACKNOWLEDGED, row[0]):
+                # M1-374: the operator attested the comment does not exist. Nothing to
+                # reconcile or post, and no network call: see `acknowledge_comment_absence`.
                 continue
             intent = events(conn, "forecast_intent", row[0])[-1]
             if str(intent["project_id"]) != project:
