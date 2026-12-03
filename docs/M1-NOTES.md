@@ -18675,3 +18675,15 @@ and it makes `022` mean the same in every encoding SQLite has.
 - Against `de910c1`'s SQL, exactly the six UTF-16 cases fail and the UTF-8 cases pass.
 - Mutants on the rewritten clauses: 7 of 7 killed. The eighth, the timestamp length clause,
   survived as equivalent and was removed.
+
+**Round 3 (`edf14f4`): APPROVE, no blockers and no observations.** All round-1 and round-2
+findings were confirmed closed. The reviewer re-ran B1 on `de910c1` and on the reviewed commit,
+in all three encodings.
+
+**AC3 on the live ledger (2026-12-03, before merge).** The live ledger was copied with the SQLite
+backup API from a read-only connection; the copy was written to scratch, so the live file was
+only read. The copy: `integrity_check` ok, schema 21, UTF-8. The same before-and-after comparison
+as the AC3 test (`_existing_state`) was run over every existing `sqlite_master` object (118), every
+existing table's rows (75,190), each run's packet hash (752) and each record's hash and stamped
+packet digest (359). The copy was then upgraded to 22, and **all of it was unchanged**. Both new
+tables are present.
