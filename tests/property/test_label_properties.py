@@ -593,7 +593,14 @@ def test_the_builder_strategy_reaches_both_outcomes() -> None:
     @given(
         st.dictionaries(
             _uniform(["class", "region", "Class", " a", "b_c"]),
-            st.lists(_uniform(["wire", "local", "Wire", "x"]), min_size=0, max_size=3),
+            # Mostly well-formed lists, so acceptance is common; duplicates, an empty list, a
+            # bad key or a bad token each refuse. Measured split recorded in M1-NOTES.
+            st.one_of(
+                st.lists(
+                    _uniform(["wire", "local", "x", "a1"]), min_size=1, max_size=3, unique=True
+                ),
+                st.lists(_uniform(["wire", "Wire", "x"]), min_size=0, max_size=3),
+            ),
             max_size=3,
         )
     )
@@ -606,7 +613,9 @@ def test_the_builder_strategy_reaches_both_outcomes() -> None:
             outcomes[False] += 1
 
     draw()
-    assert outcomes[True] > 50 and outcomes[False] > 50
+    # Measured 182 accepted / 618 refused at 800 derandomized draws (2026-12-03); the floor
+    # leaves margin, since the full suite drew differently from a solo run once already.
+    assert outcomes[True] > 100 and outcomes[False] > 100
 
 
 def test_a_question_labelling_refuses_an_unknown_question_without_a_value_in_the_message(
