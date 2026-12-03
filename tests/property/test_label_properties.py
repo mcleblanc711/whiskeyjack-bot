@@ -429,11 +429,11 @@ def test_the_reader_strategy_reaches_every_outcome_on_the_columns_it_judges(
         by_column[(case[0], "refused" if outcome == READ_BACK else outcome)] += 1
 
     draw()
-    # Columns the reader judges, where the trigger admits shapes the registry does not: the
-    # version, key, value, program labeller and time. Each is both refused by the reader and,
-    # with a legitimate replacement, read. (The model-labeller columns cannot change alone
-    # without breaking the one-form rule, so the trigger refuses those first; the subject and
-    # set columns change which rows the query selects.)
+    # The vocabulary columns -- version, key, value -- are the registry's alone: the trigger
+    # admits a shape the registry does not, so each is both refused by the reader and, with a
+    # legitimate replacement, read. The shape columns -- program labeller and time -- are refused
+    # by the trigger itself since review round 1, so the reader never sees a bad one; each is
+    # both trigger-refused and read. (Trigger/reader agreement on those is property 7's.)
     assert _COLUMN_NAMES[4:8] + _COLUMN_NAMES[10:] == (
         "label_set_version",
         "label_key",
@@ -441,10 +441,13 @@ def test_the_reader_strategy_reaches_every_outcome_on_the_columns_it_judges(
         "labeller_program_version",
         "created_at_utc",
     )
-    for column in (4, 5, 6, 7, 10):
+    for column in (4, 5, 6):
         assert by_column[(column, "refused")] > 0, _COLUMN_NAMES[column]
-    for column in (4, 5, 6, 7):
         assert by_column[(column, "read")] > 0, _COLUMN_NAMES[column]
+    for column in (7, 10):
+        assert by_column[(column, "refused")] == 0, _COLUMN_NAMES[column]
+        assert by_column[(column, "trigger")] > 0, _COLUMN_NAMES[column]
+    assert by_column[(7, "read")] > 0
 
 
 # --- 4. latest is a total order ------------------------------------------------------------
