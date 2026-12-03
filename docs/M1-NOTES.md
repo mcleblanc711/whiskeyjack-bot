@@ -18603,3 +18603,45 @@ The first run left **six survivors**:
 - **A reach-test bug found on the first run:** the corrupted row reused the original
   `labelling_id`, so 022's agreement and UNIQUE clauses refused nearly every corruption before
   the reader saw it. The test gives the corrupted row its own labelling.
+
+### Review
+
+**Round 1 (`31e1a5c`): APPROVE, no blockers.** Three non-blocking observations. All three were
+reproduced by execution on `31e1a5c` before any fix. The owner chose to fix all three on the
+branch and run round 2 (2026-12-03): `022` is not yet on master, and tightening a trigger after
+merge would cost a migration of its own.
+
+1. **The trigger admitted shapes the reader refuses.** Reproduced with three direct SQL inserts,
+   each admitted and then refused by the reader:
+   - a program version of only U+00A0 (non-breaking space);
+   - a 64-hex digest followed by `\0junk`, which SQLite's `length()` measures as 64 because it
+     stops at the NUL;
+   - `created_at_utc = 'yesterday'`.
+
+   **Fix: the trigger now checks every shape the reader checks, using the reader's own
+   definitions.**
+   - Blank means Python's `str.strip()`: all 29 `str.isspace()` code points, spelled as `char()`
+     lists that `test_the_migrations_whitespace_set_is_pythons` re-derives.
+   - No NUL in any text column, detected through `CAST(x AS BLOB)`.
+   - Labeller strings carry no surrounding whitespace.
+   - The digest is 64 bytes long and contains no NUL.
+   - `created_at_utc` must be the writer's fixed-width form and a real time:
+     - SQLite's `datetime()` turns 30 February into 2 March and admits hour 24 and year 0, so the
+       date must survive `datetime()` unchanged, year 0 is refused, and hour, minute and second
+       are bounded explicitly;
+     - the reader's regex now uses `[0-9]`, because `\d` matches every Unicode decimal digit.
+
+   **Verification:**
+   - A **parity property** (`test_the_trigger_admits_a_shape_exactly_when_the_reader_does`, plus a
+     1,500-draw reach test) checks six columns. For each, the trigger admits a drawn value
+     exactly when `_verified` accepts it, and every column reaches both outcomes.
+   - Run against the round-1 `022`, the property **fails** at once: the trigger admits a labeller
+     string of `'\t 1.0'` that the reader refuses.
+   - 16 new mutants against the new clauses and the two Python fixes were all killed.
+   - Some of the round-1 mutant patterns targeted SQL that the rewrite replaced. The clauses
+     those mutants removed are still covered by the unit tests named above.
+2. **Constructing `LabelRegistry((None,))` directly** made the readers raise `AttributeError`.
+   **Fix:** `LabelRegistry.__post_init__` now applies the factory's rules (a tuple of
+   `LabelSetVersion` entries, each (name, version) once, each name on one subject), and
+   `build_registry` only sorts. A test covers direct construction.
+3. **`SCHEMA.md`'s export contract still said "all eighteen tables".** Now twenty.

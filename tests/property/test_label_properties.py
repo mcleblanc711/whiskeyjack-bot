@@ -640,3 +640,137 @@ def test_a_question_labelling_refuses_an_unknown_question_without_a_value_in_the
         assert str(UNKNOWN_QUESTION) not in str(caught.value)
     finally:
         conn.execute("ROLLBACK")
+
+
+# --- 7. the trigger's shape is the reader's shape (review round 1) ----------------------------
+
+_SPACES = [chr(code) for code in range(0x110000) if chr(code).isspace()]
+_SPICE = [*_SPACES, "\x00", "٢", "A", "g", "-", ""]
+
+
+@st.composite
+def _spiced(draw: st.DrawFn, base: str) -> str:
+    """``base`` with one character replaced, inserted or appended from a pool of near misses."""
+    position = draw(st.integers(0, len(base)))
+    spice = _pick(draw, _SPICE)
+    mode = _pick(draw, ["replace", "insert"])
+    if mode == "replace" and position < len(base):
+        return base[:position] + spice + base[position + 1 :]
+    return base[:position] + spice + base[position:]
+
+
+_STAMPS = st.datetimes(
+    min_value=__import__("datetime").datetime(1, 1, 1),
+    max_value=__import__("datetime").datetime(9999, 12, 31, 23, 59, 59, 999999),
+).map(lambda moment: moment.isoformat(timespec="microseconds") + "+00:00")
+_STAMP_LIKE = st.one_of(
+    _STAMPS,
+    _STAMPS.flatmap(_spiced),
+    _uniform(
+        [
+            "2026-02-29T12:00:00.000000+00:00",
+            "2024-02-29T12:00:00.000000+00:00",
+            "2026-12-03T24:00:00.000000+00:00",
+            "0000-01-01T00:00:00.000000+00:00",
+            "2026-12-03T12:00:00.000000+00:00\x00",
+        ]
+    ),
+    HOSTILE_TEXT,
+)
+_HEX64 = st.text("0123456789abcdef", min_size=64, max_size=64)
+_SHA_LIKE = st.one_of(
+    _HEX64, _HEX64.flatmap(_spiced), _HEX64.map(lambda sha: sha + "\x00junk"), HOSTILE_TEXT
+)
+_WORD_LIKE = st.one_of(
+    _uniform(["p 1.0", "model", "openai/gpt-x", "label-x"]).flatmap(_spiced),
+    _uniform(["p 1.0", "model", "label-x"]),
+    HOSTILE_TEXT,
+)
+# (column, strategy, labeller form the rest of the row takes)
+_PARITY: dict[int, tuple[st.SearchStrategy[Any], str]] = {
+    0: (_WORD_LIKE, "program"),  # label_id
+    1: (_WORD_LIKE, "program"),  # labelling_id
+    7: (_WORD_LIKE, "program"),  # labeller_program_version
+    8: (_WORD_LIKE, "model"),  # labeller_model_id
+    9: (_SHA_LIKE, "model"),  # labeller_prompt_sha256
+    10: (_STAMP_LIKE, "program"),  # created_at_utc
+}
+
+
+@st.composite
+def _parity_cases(draw: st.DrawFn) -> tuple[int, Any]:
+    column = _pick(draw, sorted(_PARITY))
+    return column, draw(_PARITY[column][0])
+
+
+def _parity(conn: sqlite3.Connection, document_id: str, column: int, value: Any) -> bool:
+    """Assert trigger-admits == reader-accepts for one row; return whether it was admitted."""
+    row: list[Any] = [
+        "label-p",
+        "labelling-p",
+        document_id,
+        "fixture_publisher",
+        1,
+        "class",
+        "wire",
+        "p 1.0",
+        None,
+        None,
+        "2026-12-03T12:00:00.000000+00:00",
+    ]
+    if _PARITY[column][1] == "model":
+        row[7], row[8], row[9] = None, "model", "a" * 64
+    row[column] = value
+    try:
+        accepted = _verified("document", [tuple(row)], REGISTRY) is not None
+    except LabelError:
+        accepted = False
+    conn.execute("BEGIN")
+    try:
+        try:
+            conn.execute(
+                f"INSERT INTO document_labels ({', '.join(_COLUMN_NAMES)}) "
+                f"VALUES ({', '.join('?' for _ in _COLUMN_NAMES)})",
+                row,
+            )
+            admitted = True
+        except sqlite3.IntegrityError:
+            admitted = False
+        except (UnicodeEncodeError, OverflowError):
+            # sqlite3 cannot bind a lone surrogate; the writer's _non_blank refuses one first.
+            assert not accepted
+            return False
+        assert admitted == accepted, (column, repr(value), admitted, accepted)
+        if admitted:
+            read = read_document_labels(conn, document_id, "fixture_publisher", registry=REGISTRY)
+            assert read is not None and read.labelling_id == row[1]
+        return admitted
+    finally:
+        conn.execute("ROLLBACK")
+
+
+@given(case=_parity_cases())
+@settings(max_examples=400)
+def test_the_trigger_admits_a_shape_exactly_when_the_reader_does(
+    ledger: tuple[sqlite3.Connection, tuple[str, ...]], case: tuple[int, Any]
+) -> None:
+    conn, (document_id, _) = ledger
+    _parity(conn, document_id, *case)
+
+
+def test_the_parity_strategy_reaches_both_outcomes_on_every_column(
+    ledger: tuple[sqlite3.Connection, tuple[str, ...]],
+) -> None:
+    conn, (document_id, _) = ledger
+    by_column: Counter[tuple[int, bool]] = Counter()
+
+    @settings(max_examples=1500, database=None, derandomize=True, deadline=None)
+    @given(_parity_cases())
+    def draw(case: tuple[int, Any]) -> None:
+        by_column[(case[0], _parity(conn, document_id, *case))] += 1
+
+    draw()
+    for column in _PARITY:
+        name = _COLUMN_NAMES[column]
+        assert by_column[(column, True)] >= 10, (name, dict(by_column))
+        assert by_column[(column, False)] >= 10, (name, dict(by_column))

@@ -40,12 +40,25 @@
 -- or a `research_runs` row. A label on a question the ledger never touched would be a label about
 -- nothing in it.
 --
--- BLANK MEANS WHITESPACE OF ANY KIND
+-- THE TRIGGER'S SHAPE IS THE READER'S SHAPE
 --
--- SQLite's one-argument trim() strips spaces only, so `trim(x) = ''` lets a tab-only value through
--- (M1-603's trap, again in 021 as M1-376). Every blank test here strips space, tab, LF, VT, FF and
--- CR. The writer refuses more (Python's str.strip()); this is the ledger's own floor.
+-- A row this trigger admits and `labels.py`'s verified reader refuses would be a stored row no
+-- reader can use, so every shape the reader checks is checked here too, with the reader's own
+-- definitions (review round 1, M1-615). Only the vocabulary -- which set, version, key and value --
+-- is the registry's alone. `tests/property/test_label_properties.py` holds the parity: for each
+-- shape column, the trigger admits a value exactly when the reader accepts it.
 --
+--   Blank is Python's str.strip(): every one of the 29 code points str.isspace() names, not
+--   SQLite's one-argument trim(), which strips spaces only (M1-603's trap, again in 021 as
+--   M1-376). The char() list is that set, generated from Python, and a test re-derives it.
+--   A NUL is refused in every text column: SQLite's length() and GLOB stop at a NUL, so only
+--   `CAST(x AS BLOB)` sees one (a 64-hex digest with `\0junk` behind it measures 64 otherwise).
+--   A labeller string carries no surrounding whitespace, so two spellings cannot name one
+--   labeller. `created_at_utc` is the writer's fixed-width UTC form, and a real time: SQLite's
+--   datetime() quietly turns 30 February into 2 March and admits hour 24 and year 0, so the date
+--   must survive datetime() unchanged, year 0 is refused, and the hour, minute and second are
+--   bounded explicitly.
+
 -- APPEND-ONLY
 --
 -- Like every evidence table (003): no UPDATE, no DELETE. A relabelling is a new labelling, at the
@@ -103,38 +116,55 @@ BEGIN
     WHERE NOT EXISTS (
         SELECT 1 FROM research_documents WHERE document_id = NEW.document_id
     );
-    SELECT RAISE(ABORT, 'document_labels: label_id, labelling_id, label_set, label_key, label_value and created_at_utc must be non-blank text')
+    SELECT RAISE(ABORT, 'document_labels: label_id, labelling_id, label_set, label_key and label_value must be non-blank text with no NUL')
     WHERE typeof(NEW.label_id) IS NOT 'text'
-       OR length(trim(NEW.label_id, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_id AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.labelling_id) IS NOT 'text'
-       OR length(trim(NEW.labelling_id, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.labelling_id AS BLOB), x'00') > 0
+       OR length(trim(NEW.labelling_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_set) IS NOT 'text'
-       OR length(trim(NEW.label_set, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_set AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_set, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_key) IS NOT 'text'
-       OR length(trim(NEW.label_key, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_key AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_key, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_value) IS NOT 'text'
-       OR length(trim(NEW.label_value, ' ' || char(9, 10, 11, 12, 13))) = 0
-       OR typeof(NEW.created_at_utc) IS NOT 'text'
-       OR length(trim(NEW.created_at_utc, ' ' || char(9, 10, 11, 12, 13))) = 0;
+       OR instr(CAST(NEW.label_value AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_value, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0;
     SELECT RAISE(ABORT, 'document_labels: label_set_version must be an integer of at least 1')
     WHERE typeof(NEW.label_set_version) IS NOT 'integer' OR NEW.label_set_version < 1;
     SELECT RAISE(ABORT, 'document_labels: the labeller is a program version, or a model id with a prompt sha256, and not both')
     WHERE NOT (
         (
             typeof(NEW.labeller_program_version) = 'text'
-            AND length(trim(NEW.labeller_program_version, ' ' || char(9, 10, 11, 12, 13))) > 0
+            AND instr(CAST(NEW.labeller_program_version AS BLOB), x'00') = 0
+            AND length(NEW.labeller_program_version) > 0
+            AND NEW.labeller_program_version = trim(NEW.labeller_program_version, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))
             AND NEW.labeller_model_id IS NULL
             AND NEW.labeller_prompt_sha256 IS NULL
         )
         OR (
             NEW.labeller_program_version IS NULL
             AND typeof(NEW.labeller_model_id) = 'text'
-            AND length(trim(NEW.labeller_model_id, ' ' || char(9, 10, 11, 12, 13))) > 0
+            AND instr(CAST(NEW.labeller_model_id AS BLOB), x'00') = 0
+            AND length(NEW.labeller_model_id) > 0
+            AND NEW.labeller_model_id = trim(NEW.labeller_model_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))
             AND typeof(NEW.labeller_prompt_sha256) = 'text'
-            AND length(NEW.labeller_prompt_sha256) = 64
+            AND length(CAST(NEW.labeller_prompt_sha256 AS BLOB)) = 64
+            AND instr(CAST(NEW.labeller_prompt_sha256 AS BLOB), x'00') = 0
             AND NEW.labeller_prompt_sha256 NOT GLOB '*[^0-9a-f]*'
         )
     );
+    SELECT RAISE(ABORT, 'document_labels: created_at_utc must be a real UTC time written YYYY-MM-DDTHH:MM:SS.ffffff+00:00')
+    WHERE typeof(NEW.created_at_utc) IS NOT 'text'
+       OR length(CAST(NEW.created_at_utc AS BLOB)) <> 32
+       OR NEW.created_at_utc NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]+00:00'
+       OR substr(NEW.created_at_utc, 1, 4) = '0000'
+       OR substr(NEW.created_at_utc, 12, 2) > '23'
+       OR substr(NEW.created_at_utc, 15, 2) > '59'
+       OR substr(NEW.created_at_utc, 18, 2) > '59'
+       OR datetime(substr(NEW.created_at_utc, 1, 19)) IS NOT replace(substr(NEW.created_at_utc, 1, 19), 'T', ' ');
     SELECT RAISE(ABORT, 'document_labels: every row of a labelling names the same document, set, version, labeller and time')
     WHERE EXISTS (
         SELECT 1 FROM document_labels
@@ -177,38 +207,55 @@ BEGIN
            NOT EXISTS (SELECT 1 FROM forecast_records WHERE question_id = NEW.question_id)
            AND NOT EXISTS (SELECT 1 FROM research_runs WHERE question_id = NEW.question_id)
        );
-    SELECT RAISE(ABORT, 'question_labels: label_id, labelling_id, label_set, label_key, label_value and created_at_utc must be non-blank text')
+    SELECT RAISE(ABORT, 'question_labels: label_id, labelling_id, label_set, label_key and label_value must be non-blank text with no NUL')
     WHERE typeof(NEW.label_id) IS NOT 'text'
-       OR length(trim(NEW.label_id, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_id AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.labelling_id) IS NOT 'text'
-       OR length(trim(NEW.labelling_id, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.labelling_id AS BLOB), x'00') > 0
+       OR length(trim(NEW.labelling_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_set) IS NOT 'text'
-       OR length(trim(NEW.label_set, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_set AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_set, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_key) IS NOT 'text'
-       OR length(trim(NEW.label_key, ' ' || char(9, 10, 11, 12, 13))) = 0
+       OR instr(CAST(NEW.label_key AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_key, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0
        OR typeof(NEW.label_value) IS NOT 'text'
-       OR length(trim(NEW.label_value, ' ' || char(9, 10, 11, 12, 13))) = 0
-       OR typeof(NEW.created_at_utc) IS NOT 'text'
-       OR length(trim(NEW.created_at_utc, ' ' || char(9, 10, 11, 12, 13))) = 0;
+       OR instr(CAST(NEW.label_value AS BLOB), x'00') > 0
+       OR length(trim(NEW.label_value, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) = 0;
     SELECT RAISE(ABORT, 'question_labels: label_set_version must be an integer of at least 1')
     WHERE typeof(NEW.label_set_version) IS NOT 'integer' OR NEW.label_set_version < 1;
     SELECT RAISE(ABORT, 'question_labels: the labeller is a program version, or a model id with a prompt sha256, and not both')
     WHERE NOT (
         (
             typeof(NEW.labeller_program_version) = 'text'
-            AND length(trim(NEW.labeller_program_version, ' ' || char(9, 10, 11, 12, 13))) > 0
+            AND instr(CAST(NEW.labeller_program_version AS BLOB), x'00') = 0
+            AND length(NEW.labeller_program_version) > 0
+            AND NEW.labeller_program_version = trim(NEW.labeller_program_version, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))
             AND NEW.labeller_model_id IS NULL
             AND NEW.labeller_prompt_sha256 IS NULL
         )
         OR (
             NEW.labeller_program_version IS NULL
             AND typeof(NEW.labeller_model_id) = 'text'
-            AND length(trim(NEW.labeller_model_id, ' ' || char(9, 10, 11, 12, 13))) > 0
+            AND instr(CAST(NEW.labeller_model_id AS BLOB), x'00') = 0
+            AND length(NEW.labeller_model_id) > 0
+            AND NEW.labeller_model_id = trim(NEW.labeller_model_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))
             AND typeof(NEW.labeller_prompt_sha256) = 'text'
-            AND length(NEW.labeller_prompt_sha256) = 64
+            AND length(CAST(NEW.labeller_prompt_sha256 AS BLOB)) = 64
+            AND instr(CAST(NEW.labeller_prompt_sha256 AS BLOB), x'00') = 0
             AND NEW.labeller_prompt_sha256 NOT GLOB '*[^0-9a-f]*'
         )
     );
+    SELECT RAISE(ABORT, 'question_labels: created_at_utc must be a real UTC time written YYYY-MM-DDTHH:MM:SS.ffffff+00:00')
+    WHERE typeof(NEW.created_at_utc) IS NOT 'text'
+       OR length(CAST(NEW.created_at_utc AS BLOB)) <> 32
+       OR NEW.created_at_utc NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]+00:00'
+       OR substr(NEW.created_at_utc, 1, 4) = '0000'
+       OR substr(NEW.created_at_utc, 12, 2) > '23'
+       OR substr(NEW.created_at_utc, 15, 2) > '59'
+       OR substr(NEW.created_at_utc, 18, 2) > '59'
+       OR datetime(substr(NEW.created_at_utc, 1, 19)) IS NOT replace(substr(NEW.created_at_utc, 1, 19), 'T', ' ');
     SELECT RAISE(ABORT, 'question_labels: every row of a labelling names the same question, set, version, labeller and time')
     WHERE EXISTS (
         SELECT 1 FROM question_labels

@@ -111,8 +111,10 @@ packet hash. The vocabulary (which sets, versions, keys and values exist) is the
 trigger, so a new label set needs no migration. Written only by
 `labels.py:append_document_labels`; read by `labels.py:read_document_labels`, which returns
 the latest labelling (highest version, then latest `created_at_utc`, then highest
-`labelling_id`) or a named version. Never read by `forecast/inputs.py`: labels do not reach the
-model. v1 registers no production label set.
+`labelling_id`) or a named version. The trigger checks every shape the reader checks (blank is
+Python's `str.strip()`, no NUL in any text column, labeller strings without surrounding whitespace,
+a real creation time), so no stored row is one the reader refuses for its shape. Never read by
+`forecast/inputs.py`: labels do not reach the model. v1 registers no production label set.
 
 | Column | Type | Since | Definition |
 | --- | --- | --- | --- |
@@ -126,7 +128,7 @@ model. v1 registers no production label set.
 | `labeller_program_version` | TEXT | 022 | The labelling program and its version, when a program labelled; NULL when a model did. |
 | `labeller_model_id` | TEXT | 022 | The model that labelled, when a model did; NULL when a program did. |
 | `labeller_prompt_sha256` | TEXT | 022 | Lower-case sha256 of the prompt that model was given; present exactly when `labeller_model_id` is. The trigger admits exactly one labeller form. |
-| `created_at_utc` | TEXT | 022 | When the labelling was written; one fixed-width UTC timestamp shared by its rows. |
+| `created_at_utc` | TEXT | 022 | When the labelling was written: one real UTC time in the fixed-width form `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, shared by its rows (checked by trigger). |
 
 ### `forecast_arms`
 
@@ -242,8 +244,10 @@ packet hash. The vocabulary (which sets, versions, keys and values exist) is the
 trigger, so a new label set needs no migration. Written only by
 `labels.py:append_question_labels`; read by `labels.py:read_question_labels`, which returns
 the latest labelling (highest version, then latest `created_at_utc`, then highest
-`labelling_id`) or a named version. Never read by `forecast/inputs.py`: labels do not reach the
-model. v1 registers no production label set.
+`labelling_id`) or a named version. The trigger checks every shape the reader checks (blank is
+Python's `str.strip()`, no NUL in any text column, labeller strings without surrounding whitespace,
+a real creation time), so no stored row is one the reader refuses for its shape. Never read by
+`forecast/inputs.py`: labels do not reach the model. v1 registers no production label set.
 
 | Column | Type | Since | Definition |
 | --- | --- | --- | --- |
@@ -257,7 +261,7 @@ model. v1 registers no production label set.
 | `labeller_program_version` | TEXT | 022 | The labelling program and its version, when a program labelled; NULL when a model did. |
 | `labeller_model_id` | TEXT | 022 | The model that labelled, when a model did; NULL when a program did. |
 | `labeller_prompt_sha256` | TEXT | 022 | Lower-case sha256 of the prompt that model was given; present exactly when `labeller_model_id` is. The trigger admits exactly one labeller form. |
-| `created_at_utc` | TEXT | 022 | When the labelling was written; one fixed-width UTC timestamp shared by its rows. |
+| `created_at_utc` | TEXT | 022 | When the labelling was written: one real UTC time in the fixed-width form `YYYY-MM-DDTHH:MM:SS.ffffff+00:00`, shared by its rows (checked by trigger). |
 
 ### `research_documents`
 
@@ -611,7 +615,7 @@ rather than clamped at zero. `spot_peer` is MiniBench's ranking score.
 (`export.py:export_ledger`). Opens the ledger read-only and reads every table in one
 snapshot; never mutates the `.db` or `-wal`.
 
-- **Files:** one `<table>.jsonl` or `<table>.parquet` per ledger table -- all eighteen tables
+- **Files:** one `<table>.jsonl` or `<table>.parquet` per ledger table -- all twenty tables
   above, `schema_migrations` included -- plus `manifest.json`, written last. A directory
   without a manifest is not an export. Nothing is overwritten.
 - **Rows:** every column of every row, as `export.py:EXPORTED_TABLES` declares them, read

@@ -63,7 +63,8 @@ _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _VALUE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # Fixed width, so text order is time order: the reader's tiebreak compares these as text.
-_CREATED_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00")
+# ASCII digits only: ``\d`` also matches every Unicode decimal digit.
+_CREATED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}\+00:00")
 
 # The INTEGER range SQLite stores; outside it sqlite3 raises a raw OverflowError (M1-614).
 _SQLITE_INTEGER_MIN = -(2**63)
@@ -198,9 +199,27 @@ def label_set_version(
 
 @dataclass(frozen=True)
 class LabelRegistry:
-    """Every registered label set version. Build one with :func:`build_registry`."""
+    """Every registered label set version. Build one with :func:`build_registry`.
+
+    Constructing one directly is held to the same rules (review round 1): each entry a
+    :class:`LabelSetVersion`, each (name, version) once, each name on one subject.
+    """
 
     entries: tuple[LabelSetVersion, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.entries) is not tuple:
+            raise LabelError("a registry's entries must be a tuple of label set versions")
+        seen: dict[str, LabelSubject] = {}
+        versions: set[tuple[str, int]] = set()
+        for entry in self.entries:
+            if not isinstance(entry, LabelSetVersion):
+                raise LabelError("a registry entry must be a label set version")
+            if (entry.name, entry.version) in versions:
+                raise LabelError("a label set version is registered twice")
+            if seen.setdefault(entry.name, entry.subject) != entry.subject:
+                raise LabelError("every version of a label set must label the same subject")
+            versions.add((entry.name, entry.version))
 
     def get(self, name: str, version: int) -> LabelSetVersion | None:
         for entry in self.entries:
@@ -217,17 +236,9 @@ class LabelRegistry:
 
 
 def build_registry(*entries: LabelSetVersion) -> LabelRegistry:
-    """A registry of ``entries``: each (name, version) once, each name on one subject."""
-    seen: dict[str, LabelSubject] = {}
-    versions: set[tuple[str, int]] = set()
-    for entry in entries:
-        if not isinstance(entry, LabelSetVersion):
-            raise LabelError("a registry entry must be a label set version")
-        if (entry.name, entry.version) in versions:
-            raise LabelError("a label set version is registered twice")
-        if seen.setdefault(entry.name, entry.subject) != entry.subject:
-            raise LabelError("every version of a label set must label the same subject")
-        versions.add((entry.name, entry.version))
+    """A registry of ``entries``, in (name, version) order; :class:`LabelRegistry` checks them."""
+    if any(not isinstance(entry, LabelSetVersion) for entry in entries):
+        raise LabelError("a registry entry must be a label set version")
     return LabelRegistry(tuple(sorted(entries, key=lambda entry: (entry.name, entry.version))))
 
 

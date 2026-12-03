@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import itertools
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -49,6 +50,7 @@ from whiskeyjack_bot.forecast.store import read_forecast_record
 from whiskeyjack_bot.labels import (
     LABEL_REGISTRY,
     LabelError,
+    LabelRegistry,
     Labeller,
     LabelSetVersion,
     StoredLabelling,
@@ -229,23 +231,98 @@ def test_label_rows_can_be_neither_updated_nor_deleted(
     assert _count(conn) == 3
 
 
-_WHITESPACE = [" ", "\t", "\n", "\r", "\x0b", "\x0c", " \t\r\n"]
+# Python's str.strip() set -- the reader's definition of blank -- derived, never written out.
+_PY_WHITESPACE = [chr(code) for code in range(0x110000) if chr(code).isspace()]
+_WHITESPACE = [*_PY_WHITESPACE, " \t\r\n", "\u00a0\u3000"]
+_TEXT_COLUMNS = ["label_id", "labelling_id", "label_set", "label_key", "label_value"]
+
+
+def test_the_migrations_whitespace_set_is_pythons() -> None:
+    """022 spells the set as char() lists; each one must be exactly str.isspace()'s 29."""
+    sql = (SRC / "migrations" / "022_label_sidecars.sql").read_text(encoding="utf-8")
+    lists = re.findall(r"trim\(NEW\.\w+, char\(([0-9, ]+)\)\)", sql)
+    assert len(lists) == 2 * (len(_TEXT_COLUMNS) + 2)  # five columns + two labeller strings
+    expected = sorted(ord(ch) for ch in _PY_WHITESPACE)
+    assert len(expected) == 29
+    for found in lists:
+        assert [int(code) for code in found.split(",")] == expected
 
 
 @pytest.mark.parametrize("subject", ["document", "question"])
-@pytest.mark.parametrize(
-    "column",
-    ["label_id", "labelling_id", "label_set", "label_key", "label_value", "created_at_utc"],
-)
-@pytest.mark.parametrize("blank", _WHITESPACE, ids=repr)
+@pytest.mark.parametrize("column", _TEXT_COLUMNS)
+@pytest.mark.parametrize("blank", _WHITESPACE, ids=lambda value: repr(value)[1:-1])
 def test_the_trigger_refuses_whitespace_of_any_kind_as_blank(
     ledger: tuple[sqlite3.Connection, tuple[str, ...]], subject: str, column: str, blank: str
 ) -> None:
-    """SQLite's one-argument trim() strips spaces only (M1-376); 022 strips all six."""
+    """Blank is the reader's str.strip(), not SQLite's one-argument trim() (M1-376, r1)."""
     conn, (document_id, _) = ledger
     subject_id = document_id if subject == "document" else RUN_ONLY_QUESTION
     with pytest.raises(sqlite3.IntegrityError, match="must be non-blank text"):
         _insert(conn, subject, _row(subject, subject_id, **{column: blank}))
+
+
+@pytest.mark.parametrize("subject", ["document", "question"])
+@pytest.mark.parametrize("column", _TEXT_COLUMNS)
+@pytest.mark.parametrize("value", ["\x00", "wire\x00", "\x00wire", "wi\x00re"], ids=repr)
+def test_the_trigger_refuses_a_nul_anywhere_in_a_text_column(
+    ledger: tuple[sqlite3.Connection, tuple[str, ...]], subject: str, column: str, value: str
+) -> None:
+    """SQLite's length() stops at a NUL; only the BLOB cast sees it."""
+    conn, (document_id, _) = ledger
+    subject_id = document_id if subject == "document" else RUN_ONLY_QUESTION
+    with pytest.raises(sqlite3.IntegrityError, match="must be non-blank text with no NUL"):
+        _insert(conn, subject, _row(subject, subject_id, **{column: value}))
+
+
+_BAD_TIMES = {
+    "a-word": "yesterday",
+    "space-separator": "2026-12-03 12:00:00.000000+00:00",
+    "no-fraction": "2026-12-03T12:00:00+00:00",
+    "millis": "2026-12-03T12:00:00.000+00:00",
+    "z-suffix": "2026-12-03T12:00:00.000000Z",
+    "other-offset": "2026-12-03T12:00:00.000000+01:00",
+    "month-13": "2026-13-03T12:00:00.000000+00:00",
+    "day-0": "2026-12-00T12:00:00.000000+00:00",
+    "february-30": "2026-02-30T12:00:00.000000+00:00",
+    "february-29-common": "2026-02-29T12:00:00.000000+00:00",
+    "hour-24": "2026-12-03T24:00:00.000000+00:00",
+    "minute-60": "2026-12-03T12:60:00.000000+00:00",
+    "second-60": "2026-12-03T12:00:60.000000+00:00",
+    "year-0": "0000-12-03T12:00:00.000000+00:00",
+    "arabic-indic-digits": "٢٠٢٦-12-03T12:00:00.000000+00:00",
+    "trailing-nul": "2026-12-03T12:00:00.000000+00:00\x00",
+    "trailing-junk": "2026-12-03T12:00:00.000000+00:00x",
+    "blob": b"2026-12-03T12:00:00.000000+00:00",
+    "null": None,
+}
+
+
+@pytest.mark.parametrize("subject", ["document", "question"])
+@pytest.mark.parametrize("value", list(_BAD_TIMES.values()), ids=list(_BAD_TIMES))
+def test_the_trigger_refuses_a_creation_time_the_reader_would(
+    ledger: tuple[sqlite3.Connection, tuple[str, ...]], subject: str, value: object
+) -> None:
+    conn, (document_id, _) = ledger
+    subject_id = document_id if subject == "document" else RUN_ONLY_QUESTION
+    with pytest.raises(sqlite3.IntegrityError, match="created_at_utc must be a real UTC time"):
+        _insert(conn, subject, _row(subject, subject_id, created_at_utc=value))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-02-29T23:59:59.999999+00:00",
+        "0001-01-01T00:00:00.000000+00:00",
+        "9999-12-31T23:59:59.999999+00:00",
+    ],
+)
+def test_the_trigger_admits_a_real_time_at_the_edges(
+    ledger: tuple[sqlite3.Connection, tuple[str, ...]], value: str
+) -> None:
+    conn, (document_id, _) = ledger
+    _insert(conn, "document", _row("document", document_id, created_at_utc=value))
+    read = read_document_labels(conn, document_id, "fixture_publisher", registry=REGISTRY)
+    assert read is not None and read.created_at_utc == value
 
 
 @pytest.mark.parametrize("subject", ["document", "question"])
@@ -257,7 +334,6 @@ def test_the_trigger_refuses_whitespace_of_any_kind_as_blank(
         ("label_set", None),
         ("label_key", b"class"),
         ("label_value", b"wire"),
-        ("created_at_utc", None),
     ],
 )
 def test_the_trigger_refuses_a_text_column_holding_another_type(
@@ -266,7 +342,9 @@ def test_the_trigger_refuses_a_text_column_holding_another_type(
     """A BLOB or NULL only: TEXT affinity stores an integer or real as text before the trigger."""
     conn, (document_id, _) = ledger
     subject_id = document_id if subject == "document" else RUN_ONLY_QUESTION
-    with pytest.raises(sqlite3.IntegrityError, match="must be non-blank text|NOT NULL"):
+    with pytest.raises(
+        sqlite3.IntegrityError, match="must be non-blank text|must be a real UTC time"
+    ):
         _insert(conn, subject, _row(subject, subject_id, **{column: value}))
 
 
@@ -290,6 +368,16 @@ _LABELLERS_REFUSED = {
     "model-without-sha": (None, "model", None),
     "sha-without-model": (None, None, "a" * 64),
     "blank-model": (None, "\n", "a" * 64),
+    # The reader's shapes, which round 1 found the first trigger admitted.
+    "nbsp-program": ("\u00a0", None, None),
+    "ideographic-space-model": (None, "\u3000", "a" * 64),
+    "spaced-program": (" p 1.0", None, None),
+    "program-trailing-tab": ("p 1.0\t", None, None),
+    "spaced-model": (None, "model ", "a" * 64),
+    "nul-program": ("p\x001.0", None, None),
+    "nul-model": (None, "mo\x00del", "a" * 64),
+    "sha-then-nul-and-junk": (None, "model", "a" * 64 + "\x00junk"),
+    "nul-inside-sha": (None, "model", "a" * 32 + "\x00" + "a" * 31),
     "upper-case-sha": (None, "model", "A" * 64),
     "short-sha": (None, "model", "a" * 63),
     "long-sha": (None, "model", "a" * 65),
@@ -606,10 +694,9 @@ _CORRUPTIONS = {
     "unregistered-value": {"label_value": "satellite"},
     "unregistered-key": {"label_key": "tier"},
     "unregistered-version": {"label_set_version": 9},
-    "time-format": {"created_at_utc": "2026-12-03 12:00:00"},
-    "time-not-a-time": {"created_at_utc": "2026-13-03T12:00:00.000000+00:00"},
-    "surrounding-space-labeller": {"labeller_program_version": " direct 1.0.0"},
 }
+# Shape corruptions (time format, a spaced labeller) are no longer reachable here: since review
+# round 1 the trigger refuses them first (the tests above), which is the point.
 
 
 @pytest.mark.parametrize("change", list(_CORRUPTIONS.values()), ids=list(_CORRUPTIONS))
@@ -781,6 +868,22 @@ def test_a_set_version_built_directly_must_already_be_canonical() -> None:
         LabelSetVersion("fixture", 1, "document", (("k", ("b", "a")),))
     with pytest.raises(LabelError, match="sorted and distinct"):
         LabelSetVersion("fixture", 1, "document", (("z", ("a",)), ("a", ("a",))))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [(None,), (PUBLISHER_V1, PUBLISHER_V1), [PUBLISHER_V1], ("fixture_publisher",)],
+    ids=["none-entry", "repeated", "a-list", "a-name"],
+)
+def test_a_registry_built_directly_is_held_to_the_factorys_rules(entries: Any) -> None:
+    """Round 1: ``LabelRegistry((None,))`` reached the reader and raised AttributeError."""
+    with pytest.raises(LabelError) as caught:
+        LabelRegistry(entries)
+    assert _sanitized(caught.value)
+    with pytest.raises(LabelError):
+        LabelRegistry(
+            (PUBLISHER_V1, label_set_version("fixture_publisher", 2, "question", {"k": ["v"]}))
+        )
 
 
 def test_the_registry_refuses_a_repeated_version_and_a_set_on_two_subjects() -> None:
