@@ -3,7 +3,7 @@
 The acceptance criterion is *"Exports round-trip record IDs/counts and never mutate
 SQLite"*, and both halves are stricter than they read:
 
-- **Round-trip** is set equality of primary identifiers, per table, for all eighteen --
+- **Round-trip** is set equality of primary identifiers, per table, for all twenty --
   not a count, and not a one-sided subset. A one-sided check passes on an export that
   drops rows, which is the vacuity M1-501 lost a round to. It is also worth nothing on an
   empty table, so `test_the_seed_reaches_every_table` refuses to let that pass unnoticed.
@@ -61,7 +61,7 @@ FAKE_SECRET = "privateFAKE123456"
 
 
 def _seed_every_table(conn: sqlite3.Connection) -> None:
-    """Write at least one row into each of the eighteen exported tables.
+    """Write at least one row into each of the twenty exported tables.
 
     Raw SQL rather than the production writers, and deliberately: the point here is the
     *schema's* full surface, including tables whose writers are still Not Started
@@ -226,6 +226,22 @@ def _seed_every_table(conn: sqlite3.Connection) -> None:
             TS,
         ),
     )
+    # 022 (M1-615): one label of each kind, in both labeller forms. The trigger checks shape,
+    # not vocabulary, so raw SQL needs no registered set.
+    conn.execute(
+        "INSERT INTO document_labels (label_id, labelling_id, document_id, label_set, "
+        "label_set_version, label_key, label_value, labeller_program_version, created_at_utc) "
+        "VALUES ('label-1', 'labelling-1', 'doc-1', 'publisher_class', 1, 'class', 'wire', "
+        "'labeller 1.0.0', ?)",
+        (TS,),
+    )
+    conn.execute(
+        "INSERT INTO question_labels (label_id, labelling_id, question_id, label_set, "
+        "label_set_version, label_key, label_value, labeller_model_id, labeller_prompt_sha256, "
+        "created_at_utc) VALUES ('label-2', 'labelling-2', 100, 'question_form', 1, 'form', "
+        "'announce_by_date', 'openai/gpt', ?, ?)",
+        (SHA, TS),
+    )
     # 016 (M2-713): a reconciliation belongs to a post the ledger never recorded, so it needs
     # a second record on a question `rec-1`'s attempt does not hold (012's whole-question guard).
     seed_reconciled_post(
@@ -354,7 +370,7 @@ def test_the_hand_written_spec_matches_the_schema_column_by_column(ledger_path: 
 def test_the_export_round_trips_every_identifier_in_every_table(
     ledger_path: Path, tmp_path: Path, export_format: str
 ) -> None:
-    """Set equality per table, both directions, for all eighteen.
+    """Set equality per table, both directions, for all twenty.
 
     Equality rather than `<=` or `>=`: a subset check passes on an export that drops rows
     and a superset check passes on one that invents them, and the criterion means neither.

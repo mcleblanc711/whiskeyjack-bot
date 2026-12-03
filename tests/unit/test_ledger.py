@@ -26,6 +26,9 @@ LEDGER_TABLES = {
     "shadow_forecasts",
     # M1-614's 021: labelled never-submittable forecast arms (D62).
     "forecast_arms",
+    # M1-615's 022: append-only label sidecars for documents and questions (D63).
+    "document_labels",
+    "question_labels",
     "approval_events",
     "submission_attempts",
     "submission_verifications",

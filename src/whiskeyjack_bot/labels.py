@@ -1,0 +1,591 @@
+"""Closed-vocabulary label sets, and the writer and verified reader for 022's sidecars (M1-615).
+
+D63 makes legitimacy an **ex-ante label**: a source class is good if including it improves
+scores, and a label is a valid quality signal if it predicts that. Labels need somewhere to live
+that moves no stored hash, which is ``document_labels`` and ``question_labels`` (migration
+022). This module is the only writer and the verified reader of both.
+
+**The vocabulary is a registry in code, and the writer and the reader both enforce it.** A label
+set is a name, a vocabulary version and, per key, the closed tuple of values that key admits
+(:class:`LabelSetVersion`). An unknown set, version, key or value is refused as
+:class:`LabelError` before anything is written, and a stored row that the registry does not admit
+is refused on the way back out, because a value read back out of the ledger is untrusted. 022's
+triggers hold the row's *shape* and nothing about its words: a vocabulary in SQL would make every
+new label set a migration, which is the cost the sidecar pair exists to remove.
+
+**A published vocabulary version is frozen.** Changing what a set admits is a new version, never
+an edit, because every stored row names the version it was validated against. Each registered
+version's :attr:`LabelSetVersion.sha256` is pinned in ``tests/unit/test_labels.py``, and that
+test compares the pins with :data:`LABEL_REGISTRY` as sets, so an edit to a published version and
+a new version added without a pin both fail it.
+
+**v1 registers no production label set** (owner decision, 2026-12-03). Each labeller brings its
+own vocabulary with it: M1-369 (publisher class), M1-368 (AskNews per-article signals), M1-207
+(question form) and M1-360 (evidence roles). Tests use a fixture registry through the
+``registry`` argument, which every writer and reader takes.
+
+**A labelling is one coherent unit.** One writer call labels one id under one set version, and
+every row it writes carries the same ``labelling_id``. :func:`read_document_labels` and
+:func:`read_question_labels` return one labelling, the latest: highest vocabulary version, then
+latest ``created_at_utc``, then highest ``labelling_id``. That order reads only persisted values,
+so a replay of an export picks the same labelling the ledger does.
+
+**Labels never reach the model.** ``forecast/inputs.py`` does not read these tables or import this
+module, and nothing that builds model input loads it; ``tests/unit/test_labels.py`` holds both
+statically and out of process (AC5).
+
+Errors: one type, :class:`LabelError`, with constant messages. No message echoes a set name, a
+key, a value, an id or a stored value -- a label value can be provider text -- and every wrap is
+``from None``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Final, Literal, TypeGuard, get_args
+
+from whiskeyjack_bot.forecast.store import mint_record_id
+from whiskeyjack_bot.lifecycle import LifecycleError, transaction
+
+LabelSubject = Literal["document", "question"]
+LABEL_SUBJECTS: tuple[LabelSubject, ...] = get_args(LabelSubject)
+
+# Set names and keys are identifiers; values are short lower-case tokens. Both are authored in
+# this file, never taken from a provider, so a near miss (case, whitespace, punctuation) is an
+# unknown name and is refused, never normalized into a known one.
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_VALUE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# Fixed width, so text order is time order: the reader's tiebreak compares these as text.
+_CREATED_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00")
+
+# The INTEGER range SQLite stores; outside it sqlite3 raises a raw OverflowError (M1-614).
+_SQLITE_INTEGER_MIN = -(2**63)
+_SQLITE_INTEGER_MAX = 2**63 - 1
+
+_TABLES: Final[Mapping[LabelSubject, tuple[str, str]]] = {
+    "document": ("document_labels", "document_id"),
+    "question": ("question_labels", "question_id"),
+}
+
+
+class LabelError(Exception):
+    """A label set, label or labelling could not be registered, stored or read back.
+
+    The module's own error, for the project rule that callers handle one type. Messages are
+    constants: none echoes a name, a key, a value, an id or a stored value.
+    """
+
+
+def _non_blank(value: object) -> bool:
+    """Text a TEXT column can hold: not blank, no NUL, and encodable (see ``forecast/arms.py``)."""
+    if type(value) is not str or value.strip() == "" or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _exact_text(value: object) -> bool:
+    """Non-blank text with no surrounding whitespace, so two spellings cannot name one thing."""
+    return _non_blank(value) and type(value) is str and value == value.strip()
+
+
+def _is_int(value: object, minimum: int) -> TypeGuard[int]:
+    return type(value) is int and minimum <= value <= _SQLITE_INTEGER_MAX
+
+
+# ── the registry ─────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class LabelSetVersion:
+    """One version of one label set: its subject and, per key, the values the key admits.
+
+    The vocabulary is held canonically -- keys sorted, each key's values sorted and distinct --
+    so that two spellings of one vocabulary are one value with one :attr:`sha256`. Build one with
+    :func:`label_set_version`, which canonicalizes; constructing one directly requires the
+    canonical form already.
+    """
+
+    name: str
+    version: int
+    subject: LabelSubject
+    vocabulary: tuple[tuple[str, tuple[str, ...]], ...]
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not str or not _NAME.fullmatch(self.name):
+            raise LabelError("a label set name must be a lower-case identifier")
+        if not _is_int(self.version, 1):
+            raise LabelError("a label set version must be an integer of at least 1")
+        if type(self.subject) is not str or self.subject not in LABEL_SUBJECTS:
+            raise LabelError("a label set's subject must be document or question")
+        if type(self.vocabulary) is not tuple or not self.vocabulary:
+            raise LabelError("a label set version must have at least one key")
+        keys: list[str] = []
+        for entry in self.vocabulary:
+            if type(entry) is not tuple or len(entry) != 2:
+                raise LabelError("a label set's vocabulary must be (key, values) pairs")
+            key, values = entry
+            if type(key) is not str or not _NAME.fullmatch(key):
+                raise LabelError("a label key must be a lower-case identifier")
+            if type(values) is not tuple or not values:
+                raise LabelError("a label key must admit at least one value")
+            if any(type(value) is not str or not _VALUE.fullmatch(value) for value in values):
+                raise LabelError("a label value must be a short lower-case token")
+            if list(values) != sorted(set(values)):
+                raise LabelError("a label key's values must be sorted and distinct")
+            keys.append(key)
+        if keys != sorted(set(keys)):
+            raise LabelError("a label set's keys must be sorted and distinct")
+
+    def values_for(self, key: str) -> tuple[str, ...] | None:
+        """The values ``key`` admits, or ``None`` when this version has no such key."""
+        for name, values in self.vocabulary:
+            if name == key:
+                return values
+        return None
+
+    @property
+    def sha256(self) -> str:
+        """The digest a published version is pinned by: a frozen version never changes it."""
+        canonical = json.dumps(
+            {
+                "name": self.name,
+                "subject": self.subject,
+                "version": self.version,
+                "vocabulary": [[key, list(values)] for key, values in self.vocabulary],
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def label_set_version(
+    name: str, version: int, subject: LabelSubject, vocabulary: Mapping[str, Any]
+) -> LabelSetVersion:
+    """Build a :class:`LabelSetVersion` from ``{key: values}``, canonicalizing the order.
+
+    A duplicate value under one key is refused rather than collapsed: in an authored vocabulary
+    it is a typo, and silently dropping it would hide one.
+    """
+    if not isinstance(vocabulary, Mapping):
+        raise LabelError("a label set's vocabulary must be a mapping of key to values")
+    pairs: list[tuple[str, tuple[str, ...]]] = []
+    for key, values in vocabulary.items():
+        if type(key) is not str:
+            raise LabelError("a label key must be a lower-case identifier")
+        if isinstance(values, (str, bytes)) or not isinstance(values, (list, tuple, frozenset)):
+            raise LabelError("a label key's values must be a list of tokens")
+        listed = list(values)
+        if any(type(value) is not str for value in listed):
+            raise LabelError("a label value must be a short lower-case token")
+        if len(set(listed)) != len(listed):
+            raise LabelError("a label key's values must be distinct")
+        pairs.append((key, tuple(sorted(listed))))
+    return LabelSetVersion(name, version, subject, tuple(sorted(pairs)))
+
+
+@dataclass(frozen=True)
+class LabelRegistry:
+    """Every registered label set version. Build one with :func:`build_registry`."""
+
+    entries: tuple[LabelSetVersion, ...]
+
+    def get(self, name: str, version: int) -> LabelSetVersion | None:
+        for entry in self.entries:
+            if entry.name == name and entry.version == version:
+                return entry
+        return None
+
+    def subject_of(self, name: str) -> LabelSubject | None:
+        """The subject of set ``name``, or ``None`` when no version of it is registered."""
+        for entry in self.entries:
+            if entry.name == name:
+                return entry.subject
+        return None
+
+
+def build_registry(*entries: LabelSetVersion) -> LabelRegistry:
+    """A registry of ``entries``: each (name, version) once, each name on one subject."""
+    seen: dict[str, LabelSubject] = {}
+    versions: set[tuple[str, int]] = set()
+    for entry in entries:
+        if not isinstance(entry, LabelSetVersion):
+            raise LabelError("a registry entry must be a label set version")
+        if (entry.name, entry.version) in versions:
+            raise LabelError("a label set version is registered twice")
+        if seen.setdefault(entry.name, entry.subject) != entry.subject:
+            raise LabelError("every version of a label set must label the same subject")
+        versions.add((entry.name, entry.version))
+    return LabelRegistry(tuple(sorted(entries, key=lambda entry: (entry.name, entry.version))))
+
+
+# v1 registers no production set (owner decision, 2026-12-03): each labeller adds its own.
+LABEL_REGISTRY: Final[LabelRegistry] = build_registry()
+
+
+# ── labellers and stored labellings ─────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Labeller:
+    """Who produced a labelling: a program version, or a model id with its prompt's sha256.
+
+    Exactly one of the two forms; 022's trigger holds the same rule. Build one with
+    :meth:`program` or :meth:`model`.
+    """
+
+    program_version: str | None = None
+    model_id: str | None = None
+    prompt_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.program_version is not None:
+            if self.model_id is not None or self.prompt_sha256 is not None:
+                raise LabelError("a labeller is a program or a model, not both")
+            if not _exact_text(self.program_version):
+                raise LabelError("a program labeller's version must be non-blank text")
+            return
+        if not _exact_text(self.model_id):
+            raise LabelError("a model labeller needs a non-blank model id")
+        if type(self.prompt_sha256) is not str or not _SHA256.fullmatch(self.prompt_sha256):
+            raise LabelError("a model labeller needs its prompt's lower-case sha256")
+
+    @classmethod
+    def program(cls, version: str) -> Labeller:
+        return cls(program_version=version)
+
+    @classmethod
+    def model(cls, model_id: str, prompt_sha256: str) -> Labeller:
+        return cls(model_id=model_id, prompt_sha256=prompt_sha256)
+
+
+@dataclass(frozen=True)
+class StoredLabelling:
+    """One labelling read back and verified: every row one writer call wrote, keys sorted."""
+
+    labelling_id: str
+    subject: LabelSubject
+    subject_id: str | int
+    label_set: str
+    label_set_version: int
+    labels: tuple[tuple[str, str], ...]
+    labeller: Labeller
+    created_at_utc: str
+
+    def as_dict(self) -> dict[str, str]:
+        return dict(self.labels)
+
+
+def _columns(subject: LabelSubject) -> tuple[str, ...]:
+    return (
+        "label_id",
+        "labelling_id",
+        _TABLES[subject][1],
+        "label_set",
+        "label_set_version",
+        "label_key",
+        "label_value",
+        "labeller_program_version",
+        "labeller_model_id",
+        "labeller_prompt_sha256",
+        "created_at_utc",
+    )
+
+
+def _valid_subject_id(subject: LabelSubject, value: object) -> bool:
+    if subject == "document":
+        return _non_blank(value)
+    return _is_int(value, _SQLITE_INTEGER_MIN)
+
+
+def _verified(
+    subject: LabelSubject, rows: list[tuple[Any, ...]], registry: LabelRegistry
+) -> StoredLabelling:
+    """One labelling's rows, read back strictly against the registry.
+
+    Every column typed; every row agreeing on everything but its key and value; each key once;
+    the set version registered for this subject; and each key and value in its vocabulary. The
+    writer passes every labelling it builds through this before the INSERT, so anything refused
+    here is refused there, with no row written.
+    """
+    try:
+        if not rows or any(type(row) is not tuple or len(row) != 11 for row in rows):
+            raise ValueError
+        if any(not _non_blank(row[0]) for row in rows) or len({row[0] for row in rows}) != len(
+            rows
+        ):
+            raise ValueError
+        # The row's own id is checked and dropped: everything below reads the labelling.
+        rows = [row[1:] for row in rows]
+        head = rows[0]
+        for row in rows:
+            # Types as well as values: ``True == 1``, so equality alone would let a boolean
+            # version or id ride along with a head row that typed correctly.
+            shared, head_shared = row[:4] + row[6:], head[:4] + head[6:]
+            if shared != head_shared or [type(x) for x in shared] != [type(x) for x in head_shared]:
+                raise ValueError
+        labelling_id, subject_id, label_set, version = head[:4]
+        if not _non_blank(labelling_id) or not _valid_subject_id(subject, subject_id):
+            raise ValueError
+        if type(label_set) is not str or not _is_int(version, 1):
+            raise ValueError
+        created_at = head[9]
+        if type(created_at) is not str or not _CREATED_AT.fullmatch(created_at):
+            raise ValueError
+        datetime.fromisoformat(created_at)
+        labeller = Labeller(head[6], head[7], head[8])
+        entry = registry.get(label_set, version)
+        if entry is None or entry.subject != subject:
+            raise ValueError
+        labels: dict[str, str] = {}
+        for row in rows:
+            key, value = row[4], row[5]
+            if type(key) is not str or type(value) is not str or key in labels:
+                raise ValueError
+            admitted = entry.values_for(key)
+            if admitted is None or value not in admitted:
+                raise ValueError
+            labels[key] = value
+    except (ValueError, LabelError):
+        raise LabelError("a stored labelling does not verify against the label registry") from None
+    return StoredLabelling(
+        labelling_id=labelling_id,
+        subject=subject,
+        subject_id=subject_id,
+        label_set=label_set,
+        label_set_version=version,
+        labels=tuple(sorted(labels.items())),
+        labeller=labeller,
+        created_at_utc=created_at,
+    )
+
+
+# ── the writers ──────────────────────────────────────────────────────────────
+
+
+def _append(
+    conn: sqlite3.Connection,
+    subject: LabelSubject,
+    subject_id: object,
+    label_set: object,
+    label_set_version: object,
+    labels: object,
+    labeller: object,
+    registry: object,
+) -> StoredLabelling:
+    if not isinstance(conn, sqlite3.Connection):
+        raise LabelError("the ledger connection is not a sqlite3 connection")
+    if not isinstance(registry, LabelRegistry):
+        raise LabelError("the label registry is not a label registry")
+    if not _valid_subject_id(subject, subject_id):
+        if subject == "document":
+            raise LabelError("document_id must be a non-blank identifier")
+        raise LabelError("question_id must be an integer SQLite can store")
+    if type(label_set) is not str or not _is_int(label_set_version, 1):
+        raise LabelError("label_set must be text and label_set_version an integer of at least 1")
+    entry = registry.get(label_set, label_set_version)
+    if entry is None:
+        raise LabelError("no registered label set version has this name and version")
+    if entry.subject != subject:
+        raise LabelError("this label set labels a different subject")
+    if not isinstance(labels, Mapping) or not labels:
+        raise LabelError("labels must be a non-empty mapping of key to value")
+    for key, value in labels.items():
+        if type(key) is not str or entry.values_for(key) is None:
+            raise LabelError("a label key is not in this label set version's vocabulary")
+        if type(value) is not str or value not in (entry.values_for(key) or ()):
+            raise LabelError("a label value is not in its key's vocabulary")
+    if not isinstance(labeller, Labeller):
+        raise LabelError("the labeller is not a Labeller")
+    labelling_id = mint_record_id()
+    created_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    rows = [
+        (
+            mint_record_id(),
+            labelling_id,
+            subject_id,
+            label_set,
+            label_set_version,
+            key,
+            labels[key],
+            labeller.program_version,
+            labeller.model_id,
+            labeller.prompt_sha256,
+            created_at,
+        )
+        for key in sorted(labels)
+    ]
+    try:
+        stored = _verified(subject, rows, registry)
+    except LabelError:
+        raise LabelError(
+            "the labelling would not read back: a value is outside what the ledger verifies"
+        ) from None
+    table = _TABLES[subject][0]
+    columns = _columns(subject)
+    try:
+        with transaction(conn):
+            # Checked inside the write transaction, so the answer is the one the INSERT meets.
+            # 022's trigger holds the same rule; this only makes the refusal say which one.
+            if subject == "document":
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM research_documents WHERE document_id = ?", (subject_id,)
+                    ).fetchone()
+                    is None
+                ):
+                    raise LabelError("the labelled document is not stored in the ledger")
+            elif (
+                conn.execute(
+                    "SELECT 1 WHERE EXISTS (SELECT 1 FROM forecast_records WHERE question_id = ?) "
+                    "OR EXISTS (SELECT 1 FROM research_runs WHERE question_id = ?)",
+                    (subject_id, subject_id),
+                ).fetchone()
+                is None
+            ):
+                raise LabelError(
+                    "the ledger has no forecast record or research run for the question"
+                )
+            conn.executemany(
+                f"INSERT INTO {table} ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                rows,
+            )
+    except (sqlite3.Error, LifecycleError):
+        raise LabelError("the labelling was refused by the ledger") from None
+    return stored
+
+
+def append_document_labels(
+    conn: sqlite3.Connection,
+    *,
+    document_id: str,
+    label_set: str,
+    label_set_version: int,
+    labels: Mapping[str, str],
+    labeller: Labeller,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> StoredLabelling:
+    """Write one labelling of a stored document; return it as the reader would.
+
+    Raises :class:`LabelError` for every refusal, the writer's own and the ledger's: an unknown
+    set, version, key or value, a set that labels questions, or a document the ledger lacks.
+    """
+    return _append(
+        conn, "document", document_id, label_set, label_set_version, labels, labeller, registry
+    )
+
+
+def append_question_labels(
+    conn: sqlite3.Connection,
+    *,
+    question_id: int,
+    label_set: str,
+    label_set_version: int,
+    labels: Mapping[str, str],
+    labeller: Labeller,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> StoredLabelling:
+    """Write one labelling of a question the ledger has seen; return it as the reader would.
+
+    "Seen" is 022's rule: a ``forecast_records`` or ``research_runs`` row names the question.
+    Raises :class:`LabelError` for every refusal.
+    """
+    return _append(
+        conn, "question", question_id, label_set, label_set_version, labels, labeller, registry
+    )
+
+
+# ── the readers ──────────────────────────────────────────────────────────────
+
+
+def _read(
+    conn: sqlite3.Connection,
+    subject: LabelSubject,
+    subject_id: object,
+    label_set: object,
+    label_set_version: object,
+    registry: object,
+) -> StoredLabelling | None:
+    if not isinstance(conn, sqlite3.Connection):
+        raise LabelError("the ledger connection is not a sqlite3 connection")
+    if not isinstance(registry, LabelRegistry):
+        raise LabelError("the label registry is not a label registry")
+    if not _valid_subject_id(subject, subject_id):
+        if subject == "document":
+            raise LabelError("document_id must be a non-blank identifier")
+        raise LabelError("question_id must be an integer SQLite can store")
+    if type(label_set) is not str or registry.subject_of(label_set) is None:
+        raise LabelError("no version of this label set is registered")
+    if registry.subject_of(label_set) != subject:
+        raise LabelError("this label set labels a different subject")
+    if label_set_version is not None:
+        if not _is_int(label_set_version, 1) or registry.get(label_set, label_set_version) is None:
+            raise LabelError("no registered label set version has this name and version")
+    table, subject_column = _TABLES[subject]
+    query = (
+        f"SELECT {', '.join(_columns(subject))} FROM {table} "
+        f"WHERE {subject_column} = ? AND label_set = ?"
+    )
+    arguments: list[object] = [subject_id, label_set]
+    if label_set_version is not None:
+        query += " AND label_set_version = ?"
+        arguments.append(label_set_version)
+    query += " ORDER BY label_id"
+    # One statement is one read snapshot: every labelling is judged from the same committed state.
+    try:
+        rows = [tuple(row) for row in conn.execute(query, arguments).fetchall()]
+    except sqlite3.Error:
+        raise LabelError("the labels could not be read") from None
+    groups: dict[object, list[tuple[Any, ...]]] = {}
+    for row in rows:
+        groups.setdefault(row[1], []).append(row)
+    # Every labelling is verified, not only the winner: a corrupt version or time on any row
+    # could change which one wins.
+    labellings = [_verified(subject, group, registry) for group in groups.values()]
+    if not labellings:
+        return None
+    return max(
+        labellings,
+        key=lambda item: (item.label_set_version, item.created_at_utc, item.labelling_id),
+    )
+
+
+def read_document_labels(
+    conn: sqlite3.Connection,
+    document_id: str,
+    label_set: str,
+    *,
+    label_set_version: int | None = None,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> StoredLabelling | None:
+    """The latest labelling of ``document_id`` under ``label_set``, or ``None`` if it has none.
+
+    Latest is the highest vocabulary version, then the latest ``created_at_utc``, then the
+    highest ``labelling_id``. With ``label_set_version`` it is the latest at that version.
+    """
+    return _read(conn, "document", document_id, label_set, label_set_version, registry)
+
+
+def read_question_labels(
+    conn: sqlite3.Connection,
+    question_id: int,
+    label_set: str,
+    *,
+    label_set_version: int | None = None,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> StoredLabelling | None:
+    """The latest labelling of ``question_id`` under ``label_set``; see :func:`read_document_labels`."""
+    return _read(conn, "question", question_id, label_set, label_set_version, registry)

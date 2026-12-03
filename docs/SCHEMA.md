@@ -41,7 +41,7 @@ and bumping one never bumps another.
 
 | Constant | Value | Defined at | What it versions |
 | --- | --- | --- | --- |
-| `LEDGER_SCHEMA_VERSION` | `21` | `ledger.py:LEDGER_SCHEMA_VERSION` | The ledger schema: the number of the last migration this build applies. `connect_readonly` refuses a ledger ahead of or behind it. |
+| `LEDGER_SCHEMA_VERSION` | `22` | `ledger.py:LEDGER_SCHEMA_VERSION` | The ledger schema: the number of the last migration this build applies. `connect_readonly` refuses a ledger ahead of or behind it. |
 | `RECORD_SCHEMA_VERSION` | `1.0.0` | `forecast/record.py:RECORD_SCHEMA_VERSION` | The shape of `forecast_records.record_json` (`ForecastRecord`). Records stamped `1.1.0` are also accepted by the validator. |
 | `RESPONSE_SCHEMA_VERSION` | `1.0.0` | `forecast/schema.py:RESPONSE_SCHEMA_VERSION` | The model's output contract (`record_json.forecast`), not the prompt's version. |
 | `OBSERVATION_SCHEMA_VERSION` | `1.0.0` | `resolution.py:OBSERVATION_SCHEMA_VERSION` | `resolution_events.resolution_snapshot_json` (`ResolutionObservation`). |
@@ -100,6 +100,33 @@ authorized.
 | `note` | TEXT | 001 | Optional free-text note. |
 | `created_at_utc` | TEXT | 001 | When the decision was recorded. |
 | `payload_sha256` | TEXT | 011 | Digest of the submission payload an approval authorized. Required on `approved`, forbidden on `rejected`; NULL on an approval means one written before 011, which authorizes no post (D34). |
+
+### `document_labels`
+
+**Introduced:** `022`. **Mutability:** append-only. One ex-ante label of a document (M1-615,
+D63): under one label set at one vocabulary version, one key and its value. Each later labeller writes here (M1-368's provider signals, M1-369's publisher class, M1-360's evidence roles) without a migration of its own. A
+sidecar, not a column, for 019's reason: a new `ResearchDocument` field would move every stored
+packet hash. The vocabulary (which sets, versions, keys and values exist) is the closed registry
+`labels.py:LABEL_REGISTRY`, enforced by the writer and re-checked by the reader, never by the
+trigger, so a new label set needs no migration. Written only by
+`labels.py:append_document_labels`; read by `labels.py:read_document_labels`, which returns
+the latest labelling (highest version, then latest `created_at_utc`, then highest
+`labelling_id`) or a named version. Never read by `forecast/inputs.py`: labels do not reach the
+model. v1 registers no production label set.
+
+| Column | Type | Since | Definition |
+| --- | --- | --- | --- |
+| `label_id` | TEXT | 022 | Row identity (a UUIDv7 minted per row). |
+| `labelling_id` | TEXT | 022 | Groups the rows one writer call wrote; every row of a labelling agrees on everything but `label_key` and `label_value` (checked by trigger), and a labelling id appears in only one of the two label tables. `(labelling_id, label_key)` is UNIQUE. |
+| `document_id` | TEXT | 022 | The labelled `research_documents.document_id`; must name a stored document (checked by trigger). |
+| `label_set` | TEXT | 022 | The label set's name, as registered in `labels.py`. |
+| `label_set_version` | INTEGER | 022 | The vocabulary version the row was validated against; at least 1. A published version is frozen: a changed vocabulary is a new version. |
+| `label_key` | TEXT | 022 | One key of that version's vocabulary. |
+| `label_value` | TEXT | 022 | One of the values that key admits. |
+| `labeller_program_version` | TEXT | 022 | The labelling program and its version, when a program labelled; NULL when a model did. |
+| `labeller_model_id` | TEXT | 022 | The model that labelled, when a model did; NULL when a program did. |
+| `labeller_prompt_sha256` | TEXT | 022 | Lower-case sha256 of the prompt that model was given; present exactly when `labeller_model_id` is. The trigger admits exactly one labeller form. |
+| `created_at_utc` | TEXT | 022 | When the labelling was written; one fixed-width UTC timestamp shared by its rows. |
 
 ### `forecast_arms`
 
@@ -204,6 +231,33 @@ existed, scoped to the pipeline attempt rather than to a record.
 | `retrieval_run_id` | TEXT | 004 | The run involved: required for `generation_failed`, optional for `research_failed`. |
 | `occurred_at_utc` | TEXT | 004 | When the failure happened. |
 | `created_at_utc` | TEXT | 004 | When the row was written. |
+
+### `question_labels`
+
+**Introduced:** `022`. **Mutability:** append-only. One ex-ante label of a question (M1-615,
+D63): under one label set at one vocabulary version, one key and its value. M1-207's question-form classes write here without a migration of its own. A
+sidecar, not a column, for 019's reason: a new `ResearchDocument` field would move every stored
+packet hash. The vocabulary (which sets, versions, keys and values exist) is the closed registry
+`labels.py:LABEL_REGISTRY`, enforced by the writer and re-checked by the reader, never by the
+trigger, so a new label set needs no migration. Written only by
+`labels.py:append_question_labels`; read by `labels.py:read_question_labels`, which returns
+the latest labelling (highest version, then latest `created_at_utc`, then highest
+`labelling_id`) or a named version. Never read by `forecast/inputs.py`: labels do not reach the
+model. v1 registers no production label set.
+
+| Column | Type | Since | Definition |
+| --- | --- | --- | --- |
+| `label_id` | TEXT | 022 | Row identity (a UUIDv7 minted per row). |
+| `labelling_id` | TEXT | 022 | Groups the rows one writer call wrote; every row of a labelling agrees on everything but `label_key` and `label_value` (checked by trigger), and a labelling id appears in only one of the two label tables. `(labelling_id, label_key)` is UNIQUE. |
+| `question_id` | INTEGER | 022 | The labelled question; must appear on a `forecast_records` or `research_runs` row (checked by trigger), since the ledger has no questions table. |
+| `label_set` | TEXT | 022 | The label set's name, as registered in `labels.py`. |
+| `label_set_version` | INTEGER | 022 | The vocabulary version the row was validated against; at least 1. A published version is frozen: a changed vocabulary is a new version. |
+| `label_key` | TEXT | 022 | One key of that version's vocabulary. |
+| `label_value` | TEXT | 022 | One of the values that key admits. |
+| `labeller_program_version` | TEXT | 022 | The labelling program and its version, when a program labelled; NULL when a model did. |
+| `labeller_model_id` | TEXT | 022 | The model that labelled, when a model did; NULL when a program did. |
+| `labeller_prompt_sha256` | TEXT | 022 | Lower-case sha256 of the prompt that model was given; present exactly when `labeller_model_id` is. The trigger admits exactly one labeller form. |
+| `created_at_utc` | TEXT | 022 | When the labelling was written; one fixed-width UTC timestamp shared by its rows. |
 
 ### `research_documents`
 
