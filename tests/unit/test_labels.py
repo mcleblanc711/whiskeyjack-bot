@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 from label_rows import (
     DOCS_RUN,
+    ENCODINGS,
     FORM_V1,
     MODEL,
     PROGRAM,
@@ -480,6 +481,45 @@ def test_a_labelling_id_lives_in_one_table_and_names_each_key_once(
     _insert(conn, "question", _row("question", RUN_ONLY_QUESTION, labelling_id="q-labelling"))
     with pytest.raises(sqlite3.IntegrityError, match="already names a question labelling"):
         _insert(conn, "document", _row("document", document_id, labelling_id="q-labelling"))
+
+
+@pytest.mark.parametrize("encoding", ENCODINGS)
+def test_labels_write_and_read_back_on_every_sqlite_text_encoding(
+    tmp_path: Path, encoding: str
+) -> None:
+    """Round 2: a byte-level NUL test refused every label in a UTF-16 ledger."""
+    conn, (document_id, _) = open_label_ledger(tmp_path / "labels.sqlite3", encoding)
+    try:
+        assert conn.execute("PRAGMA encoding").fetchone()[0] == encoding
+        written = _doc(conn, document_id, labeller=MODEL)
+        assert (
+            read_document_labels(conn, document_id, "fixture_publisher", registry=REGISTRY)
+            == written
+        )
+        question = _question(conn, RUN_ONLY_QUESTION, labeller=PROGRAM)
+        assert (
+            read_question_labels(conn, RUN_ONLY_QUESTION, "fixture_form", registry=REGISTRY)
+            == question
+        )
+        # And the shapes round 1 found are still refused, in this encoding too.
+        for change in (
+            {"labeller_program_version": "\u00a0"},
+            {
+                "labeller_program_version": None,
+                "labeller_model_id": "m",
+                "labeller_prompt_sha256": "a" * 64 + "\x00junk",
+            },
+            {"created_at_utc": "yesterday"},
+            {"label_value": "wi\x00re"},
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                _insert(
+                    conn,
+                    "document",
+                    _row("document", document_id, labelling_id="direct-enc", **change),
+                )
+    finally:
+        conn.close()
 
 
 # ── AC2: the closed vocabulary, at the writer ────────────────────────────────

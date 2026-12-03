@@ -38,6 +38,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from label_rows import (
+    ENCODINGS,
     FORM_V1,
     MODEL,
     PROGRAM,
@@ -645,7 +646,25 @@ def test_a_question_labelling_refuses_an_unknown_question_without_a_value_in_the
         conn.execute("ROLLBACK")
 
 
-# --- 7. the trigger's shape is the reader's shape (review round 1) ----------------------------
+# --- 7. the trigger's shape is the reader's shape (review rounds 1 and 2) --------------------
+#
+# On every SQLite text encoding: round 2 found a byte-level NUL test that refused all text in a
+# UTF-16 ledger, which a UTF-8-only parity property could not see.
+
+
+@pytest.fixture(scope="module", params=ENCODINGS)
+def encoded_ledger(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[tuple[sqlite3.Connection, tuple[str, ...]]]:
+    encoding = request.param
+    path = tmp_path_factory.mktemp(f"labels-{encoding}") / "l.sqlite3"
+    conn, document_ids = open_label_ledger(path, encoding)
+    assert conn.execute("PRAGMA encoding").fetchone()[0] == encoding
+    try:
+        yield conn, document_ids
+    finally:
+        conn.close()
+
 
 _SPACES = [chr(code) for code in range(0x110000) if chr(code).isspace()]
 _SPICE = [*_SPACES, "\x00", "٢", "A", "g", "-", ""]
@@ -755,16 +774,16 @@ def _parity(conn: sqlite3.Connection, document_id: str, column: int, value: Any)
 @given(case=_parity_cases())
 @settings(max_examples=400)
 def test_the_trigger_admits_a_shape_exactly_when_the_reader_does(
-    ledger: tuple[sqlite3.Connection, tuple[str, ...]], case: tuple[int, Any]
+    encoded_ledger: tuple[sqlite3.Connection, tuple[str, ...]], case: tuple[int, Any]
 ) -> None:
-    conn, (document_id, _) = ledger
+    conn, (document_id, _) = encoded_ledger
     _parity(conn, document_id, *case)
 
 
 def test_the_parity_strategy_reaches_both_outcomes_on_every_column(
-    ledger: tuple[sqlite3.Connection, tuple[str, ...]],
+    encoded_ledger: tuple[sqlite3.Connection, tuple[str, ...]],
 ) -> None:
-    conn, (document_id, _) = ledger
+    conn, (document_id, _) = encoded_ledger
     by_column: Counter[tuple[int, bool]] = Counter()
 
     @settings(max_examples=1500, database=None, derandomize=True, deadline=None)

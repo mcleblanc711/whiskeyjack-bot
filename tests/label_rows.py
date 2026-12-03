@@ -93,8 +93,29 @@ def seed_documents(conn: sqlite3.Connection) -> tuple[str, ...]:
     return tuple(persist_retrieval(conn, run, documents))
 
 
-def open_label_ledger(path: Path) -> tuple[sqlite3.Connection, tuple[str, ...]]:
-    """A fresh ledger at ``path`` seeded as the module docstring says; its document ids."""
+ENCODINGS = ("UTF-8", "UTF-16le", "UTF-16be")
+
+
+def open_label_ledger(
+    path: Path, encoding: str = "UTF-8"
+) -> tuple[sqlite3.Connection, tuple[str, ...]]:
+    """A fresh ledger at ``path`` seeded as the module docstring says; its document ids.
+
+    ``encoding`` is fixed before the first table exists, the only time SQLite lets it be set.
+    The program never asks for UTF-16, but 022's triggers must mean the same in any encoding
+    SQLite has (review round 2), so the tests that hold the trigger's shape run on all three.
+    """
+    if encoding not in ENCODINGS:
+        raise ValueError(encoding)
+    if encoding != "UTF-8":
+        raw = sqlite3.connect(path)
+        try:
+            raw.execute(f"PRAGMA encoding = '{encoding}'")
+            raw.execute("CREATE TABLE encoding_probe (x)")
+            raw.execute("DROP TABLE encoding_probe")
+            raw.commit()
+        finally:
+            raw.close()
     initialize_ledger(path)
     conn = connect(path)
     document_ids = seed_documents(conn)

@@ -18645,3 +18645,33 @@ merge would cost a migration of its own.
    `LabelSetVersion` entries, each (name, version) once, each name on one subject), and
    `build_registry` only sorts. A test covers direct construction.
 3. **`SCHEMA.md`'s export contract still said "all eighteen tables".** Now twenty.
+
+**Round 2 (`de910c1`): CHANGES REQUESTED, one blocker, which the round-1 remediation introduced.**
+All three round-1 items are closed.
+
+**B1: 022 refused every label in a UTF-16 ledger.** Reproduced on `de910c1` with UTF-16le and
+UTF-16be ledgers: a valid label is refused, while UTF-8 writes it.
+
+The cause is the round-1 NUL test, `instr(CAST(x AS BLOB), x'00')`, and the BLOB-length checks
+on the digest and timestamp. In UTF-16 every ASCII character carries a zero byte, so those checks
+refused all text.
+
+**Reach.** The live ledger is UTF-8 (`PRAGMA encoding`, read-only), and `ledger.py` never sets an
+encoding. So this program never creates a UTF-16 ledger. It was fixed anyway: the fix is small,
+and it makes `022` mean the same in every encoding SQLite has.
+
+**Fix.** The trigger now reads characters, never bytes:
+- NUL is detected with `instr(x, char(0))`. Measured identical in UTF-8, UTF-16le and UTF-16be,
+  including a NUL after a full 64-character digest.
+- The digest's length is checked with `length(x)` and a separate NUL test.
+- The timestamp's length clause is gone. The anchored GLOB already fixes the length, and its
+  mutant survived as equivalent.
+
+**Verification:**
+- The parity property and its reach test run on a module ledger for **each** of the three
+  encodings.
+- A new unit test, for each encoding, writes and reads back a document label and a question label,
+  and checks that the round-1 malformed shapes (plus an embedded NUL) are refused.
+- Against `de910c1`'s SQL, exactly the six UTF-16 cases fail and the UTF-8 cases pass.
+- Mutants on the rewritten clauses: 7 of 7 killed. The eighth, the timestamp length clause,
+  survived as equivalent and was removed.
