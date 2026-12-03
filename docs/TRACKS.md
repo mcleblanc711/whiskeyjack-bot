@@ -49,6 +49,8 @@ near zero this time, with no other lane open when it started and one when it mer
 
 *(Recorded the **M5-809** merge (PR #161, round-3 approve, `684adc0`, 2026-11-30) here and in the dependency cell, and **left its Worktrees row in place**: `origin/feat/m5-809-ledger-mcp` still exists and carries the row, so `origin/master` is not the only ref holding it and dropping it would reopen the unresolvable-claim failure. `tracks.py` already ignores the row because the branch is merged.)*
 
+*(Swept the **M1-374** rows (PR #166, round-5 approve, `1ce2d89`; hotfix PR #167, `39f39c0`, 2026-12-02) and the **M1-614** row (PR #165, `4809d7a`, 2026-12-02) on `feat/m1-615-label-sidecars`. Checked before the edit: `git branch -r --no-merged origin/master` was empty, so no unmerged ref carries these rows, and their remote branches (`feat/m1-374-acknowledge-comment-absence`, `feat/m1-374-users-me-slash`, `feat/m1-614-forecast-arms`, `docs/m1-614-followup-rows`) are deleted with this change. Until it merges, `origin/master` still holds the exact rows, so `tracks.py` treats them as landed.)*
+
 ## Standing claims
 
 | Claim | Held by | Notes |
@@ -61,9 +63,7 @@ near zero this time, with no other lane open when it started and one when it mer
 
 | Item | Branch | Worktree | Adds deps? | Migration | Started |
 | --- | --- | --- | --- | --- | --- |
-| M1-374 | feat/m1-374-users-me-slash | whiskeyjack-m1-374 | no | none | 2026-12-02 |
-| M1-374 | feat/m1-374-acknowledge-comment-absence | whiskeyjack-m1-374 | no | none | 2026-12-02 |
-| M1-614 | feat/m1-614-forecast-arms | whiskeyjack-m1-614 | no | 021 | 2026-11-30 |
+| M1-615 | feat/m1-615-label-sidecars | whiskeyjack-m1-615 | no | 022 | 2026-12-03 |
 | M5-807 | feat/m5-807-source-axis | whiskeyjack-m5-807 | no | none | 2026-11-30 |
 | M5-809 | feat/m5-809-ledger-mcp | whiskeyjack-m5-809 | **yes** | none | 2026-11-30 |
 | M5-806 | feat/m5-806-replay-experiment-harness | whiskeyjack-m5-806 | no | none | 2026-11-17 |

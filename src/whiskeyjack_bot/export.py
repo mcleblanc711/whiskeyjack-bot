@@ -22,7 +22,7 @@ contract**, and three consequences follow that a dump would not have:
   type, a non-finite REAL, a BLOB, or text that is not valid UTF-8 is refused with an
   :class:`ExportError` rather than repaired into something that would no longer round-trip.
 
-**All eighteen tables are exported, and none is excluded.** ``schema_migrations`` is in
+**All twenty tables are exported, and none is excluded.** ``schema_migrations`` is in
 deliberately: it is what lets a consumer tell which schema produced the files it is
 holding. The joined per-forecast view that ``lifecycle.py`` and ``forecast/record.py``
 anticipate "at read/export time" is **not** here: assembling one record with its history
@@ -116,7 +116,7 @@ class TableSpec:
 
     ``identifier`` is the single-column primary key, and it does double duty: it is the
     ``ORDER BY`` that makes the export byte-deterministic, and it is the key the acceptance
-    criterion's set-equality check compares. All eighteen tables have one, so no table
+    criterion's set-equality check compares. All twenty tables have one, so no table
     needs a composite or a synthetic ordering.
     """
 
@@ -172,6 +172,24 @@ EXPORTED_TABLES: Final[tuple[TableSpec, ...]] = (
             Column("created_at_utc", "TEXT"),
             # 011_approval_payload_binding.sql
             Column("payload_sha256", "TEXT"),
+        ),
+    ),
+    TableSpec(
+        name="document_labels",
+        identifier="label_id",
+        columns=(
+            # 022_label_sidecars.sql
+            Column("label_id", "TEXT"),
+            Column("labelling_id", "TEXT"),
+            Column("document_id", "TEXT"),
+            Column("label_set", "TEXT"),
+            Column("label_set_version", "INTEGER"),
+            Column("label_key", "TEXT"),
+            Column("label_value", "TEXT"),
+            Column("labeller_program_version", "TEXT"),
+            Column("labeller_model_id", "TEXT"),
+            Column("labeller_prompt_sha256", "TEXT"),
+            Column("created_at_utc", "TEXT"),
         ),
     ),
     TableSpec(
@@ -265,6 +283,24 @@ EXPORTED_TABLES: Final[tuple[TableSpec, ...]] = (
             Column("detail_code", "TEXT"),
             Column("retrieval_run_id", "TEXT"),
             Column("occurred_at_utc", "TEXT"),
+            Column("created_at_utc", "TEXT"),
+        ),
+    ),
+    TableSpec(
+        name="question_labels",
+        identifier="label_id",
+        columns=(
+            # 022_label_sidecars.sql
+            Column("label_id", "TEXT"),
+            Column("labelling_id", "TEXT"),
+            Column("question_id", "INTEGER"),
+            Column("label_set", "TEXT"),
+            Column("label_set_version", "INTEGER"),
+            Column("label_key", "TEXT"),
+            Column("label_value", "TEXT"),
+            Column("labeller_program_version", "TEXT"),
+            Column("labeller_model_id", "TEXT"),
+            Column("labeller_prompt_sha256", "TEXT"),
             Column("created_at_utc", "TEXT"),
         ),
     ),

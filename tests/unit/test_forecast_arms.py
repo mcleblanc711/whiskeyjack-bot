@@ -693,7 +693,7 @@ def test_a_020_ledger_upgrades_to_021_with_its_rows_untouched(
             ).fetchall()
         finally:
             old.close()
-    assert initialize_ledger(path) == 21
+    assert initialize_ledger(path) == 22  # through 021 and on to 022 (M1-615)
     new = connect(path)
     try:
         for table, rows in before.items():

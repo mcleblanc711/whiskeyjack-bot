@@ -18390,3 +18390,300 @@ the standing risk recorded for the strict listing above.
 **Lesson:** a mock that answers any path cannot catch a path bug. A test mock for a live
 endpoint should refuse the paths the live endpoint refuses, or at least pin the exact path.
 
+## M1-615 — append-only label sidecars for documents and questions (migration 022; D63)
+
+**What shipped.** Migration `022_label_sidecars.sql` adds two new append-only tables,
+`document_labels` and `question_labels`, with their indexes. Each table has an insert-validation
+trigger plus `_no_update` and `_no_delete`. No existing table, column, index or trigger changes.
+`LEDGER_SCHEMA_VERSION` goes from 21 to 22.
+
+`labels.py` holds three things:
+- the closed-vocabulary registry: `LabelSetVersion`, `label_set_version`, `build_registry` and
+  `LABEL_REGISTRY`;
+- the labeller (`Labeller`);
+- the writers (`append_document_labels`, `append_question_labels`) and the verified readers
+  (`read_document_labels`, `read_question_labels`).
+
+Both tables are in the export (`EXPORTED_TABLES`, now twenty) and in `docs/SCHEMA.md`. Nothing
+writes a label yet: the labellers M1-369, M1-368, M1-207 and M1-360 are the callers.
+
+### Decision — v1 registers no production label set (owner, 2026-12-03)
+
+The owner was offered two options: ship the publisher-class vocabulary now, or ship the
+mechanism alone. They chose the mechanism. A vocabulary frozen before the labeller that tests it
+exists would likely need a v2 at once. Each labeller now brings its set version and the matching
+pin in `tests/unit/test_labels.py:PUBLISHED`. `LABEL_REGISTRY` is empty, and
+`test_v1_registers_no_production_label_set` says so on purpose. Every test labels against the
+fixture registry in `tests/label_rows.py` through the `registry` argument. That registry has a
+document set at two versions whose vocabularies differ, and one question set.
+
+### Decision — the vocabulary is a code registry enforced at the writer and the reader, never by the trigger
+
+AC2 asks for validation "at the writer". The trigger deliberately holds only the row's **shape**:
+- non-blank text;
+- a version of at least 1;
+- exactly one labeller form;
+- labelling agreement;
+- the labelled subject exists.
+
+If the trigger held the vocabulary, every new label set would mean a DROP/CREATE in a new
+migration. Removing that cost is the reason this pair of tables exists. The reader re-checks every
+stored row against the registry, because values read back from the ledger are untrusted.
+
+**A published version is frozen.** `LabelSetVersion.sha256` is a digest of the canonical
+vocabulary. `PUBLISHED` pins each registered version, and the test compares the two as sets.
+That catches both an edit to a published version and a new version added without a pin.
+
+### Decision — rows are grouped by `labelling_id`, and "latest" is a whole labelling
+
+The criterion says "one key and one value" per row. A labeller writes several keys at once, so
+"the latest version for an id and label set" (AC4) has to mean one coherent write. Choosing keys
+row by row could mix two labellings.
+
+Every row one writer call writes shares a `labelling_id` (a UUIDv7). The trigger requires those
+rows to agree on everything except key and value, and requires a labelling id to appear in only
+one of the two tables. `(labelling_id, label_key)` is UNIQUE.
+
+A later labelling at the same version with fewer keys replaces the earlier one entirely
+(`test_within_a_version_the_latest_labelling_wins_whole`).
+
+### Decision — the order is (version, `created_at_utc`, `labelling_id`), all persisted values
+
+Highest vocabulary version first, then the latest write, then the highest labelling id as the
+tiebreak. Every field is a stored column, so a replay from an export picks the same labelling.
+`rowid` was not used: it is not exported.
+
+`created_at_utc` is written at fixed width (`isoformat(timespec="microseconds")`, always
+`+00:00`), and the reader refuses any other format, so comparing it as text compares it as time.
+A version-and-time tie is tested directly with SQL.
+
+The reader verifies **every** labelling it fetched, not only the winner. A corrupt version or
+time on a losing row could otherwise change which labelling wins.
+
+### Decision — `label_id` is the row key; `(labelling_id, label_key)` is UNIQUE, not the primary key
+
+The first draft used the composite key. `export.py:TableSpec` requires a single-column primary
+key, because that key is both the export's `ORDER BY` and the key its round-trip check compares.
+Making the export accept composite keys would change a published contract. So each row has its
+own UUIDv7 `label_id`, like every other table's single-column id.
+
+### Decision — a question label needs a `forecast_records` or `research_runs` row (stricter reading)
+
+There is no questions table. "Naming the labelled question" is `question_id`, and the trigger
+requires the ledger to have seen that question. Each branch of that rule has a fixture question
+that only it admits (`RUN_ONLY_QUESTION`, `RECORD_ONLY_QUESTION`), and the mutation pass deletes
+each branch in turn.
+
+`post_id` is not stored. It is derivable from `forecast_records`, and a second identity column
+would need its own agreement rule.
+
+### Decision — blank means any whitespace, in the trigger
+
+The trigger strips space, tab, LF, VT, FF and CR before its blank test. SQLite's one-argument
+`trim()` strips spaces only, which is the trap recorded in M1-603 and again in M1-376.
+
+The writer refuses more than the trigger does. It uses Python's `str.strip()`, and it refuses
+leading or trailing whitespace on labeller strings, so two spellings cannot name one labeller.
+
+### Decision — the writer checks the subject exists before inserting, inside the write transaction
+
+The trigger holds this rule too. The check only lets the refusal name what is missing ("the
+labelled document is not stored in the ledger") instead of reporting a generic ledger refusal.
+
+### Decision — `labels.py` imports `forecast.store.mint_record_id`
+
+It reuses the project's UUIDv7 rather than adding a second one. The cost is that `labels.py`
+loads the `forecast` package (it loads no provider SDK; measured). Nothing in the forecast path
+imports `labels.py`.
+
+### Note — SQLite affinity is applied before a BEFORE INSERT trigger
+
+`'200'` sent to `question_id` (INTEGER) arrives as the integer 200. `7` sent to a TEXT column
+arrives as `'7'`. So the trigger's type clauses can only ever see a value affinity cannot convert:
+a BLOB, or text that is not numeric. The direct-SQL tests use exactly those. This is SQLite
+behaviour, not a gap; the writer is typed strictly anyway.
+
+### Deviation — none from the acceptance criteria
+
+### Rejected — columns on `research_documents` / `forecast_records`
+
+A new `ResearchDocument` field moves every stored packet hash (019's reason), and `submission_policy`
+recomputes that hash before every approval.
+
+### Rejected — one table per label set
+
+That would need one migration per labeller, which AC1's single pair of tables exists to avoid.
+
+### Rejected — a YAML vocabulary file like `config/locales.yaml`
+
+It would add a file-load failure surface. It would also make the vocabulary an operator-editable
+file, so an edit in place could change a published version without a version bump.
+
+### Rejected — storing the vocabulary digest on every row
+
+Versions are frozen and pinned by test, so the version number already identifies the vocabulary.
+A digest column would be one more value to keep in step.
+
+### Rejected — fixing M1-376 in 022 (owner, 2026-12-03)
+
+The fix is a DROP/CREATE of 021's trigger, which AC3 forbids. The next-session note had planned to
+fold it in; that plan is superseded. M1-376 takes its own later migration.
+
+### Deferred (do not read the absence as an omission)
+
+- **Every production labeller.** M1-368 (AskNews per-article signals), M1-369 (publisher class),
+  M1-207 (question form) and M1-360 (evidence roles). Each registers its set version and pin.
+- **A full-history reader.** AC4 needs only the latest or a named version. An analysis reader of
+  every labelling waits for the source-alpha consumer that needs it.
+- **M1-376**, as above.
+
+### Standing risk — not verifiable offline
+
+- **Deploy.** A merged migration stops the live worker at its next poll until `init-ledger` runs.
+  The deploy happens between polls. A migration does not move `config_sha256`, so the activation
+  survives.
+- **AC3 on the live ledger.** The test runs over the richest fixture ledger (`source_rows`). Before
+  deploy, the same before-and-after comparison runs against a read-only copy of the live ledger.
+
+### On the mutation and property pass
+
+**Mutation.** Each mutant was run with `PYTHONDONTWRITEBYTECODE=1`, with `__pycache__` cleared
+first, and the file was restored from its saved text rather than by `git checkout`. Result: **40
+of 41 killed**, and the one survivor is equivalent.
+
+The mutants covered:
+- **Writer:** each refusal at the writer: unknown key, unknown value, wrong subject, empty labels,
+  and the subject pre-check.
+- **Reader:**
+  - The registry, vocabulary, timestamp-format, agreement, duplicate-key and duplicate-`label_id`
+    checks.
+  - The latest-labelling order (three reorderings and `min`), and the named-version filter.
+  - The subject check.
+- **Labeller:** the one-form rule, the sha shape, and the surrounding-whitespace rule.
+- **Builder and registry:** canonical order, value tokens, duplicate values, a repeated version,
+  and a set registered on two subjects.
+- **Integer bounds:** `bool` and the 2^63 limit.
+- **022's clauses:**
+  - Document existence, and each of the two question-existence branches.
+  - The blank check that strips all whitespace.
+  - The version bound.
+  - The sha GLOB and the one-labeller-form clause.
+  - The labelling-agreement clauses for time and subject.
+  - The cross-table labelling-id clause, `_no_update` and `_no_delete`.
+
+The first run left **six survivors**:
+
+- **Three reader checks were reachable only by a direct call:** a set of the other subject, rows
+  that disagree, and a repeated key. 022's agreement and UNIQUE clauses, and the reader's
+  same-subject query, mean SQLite never hands such rows back. The checks stay, because the
+  reader's contract is that stored values are untrusted. They now have direct `_verified` tests.
+- **The builder's duplicate-value message** was also caught by the canonical-form check further
+  down. The test now pins the specific message.
+- **One pattern did not match** after `ruff format` re-wrapped the line.
+- **The `typeof(NEW.question_id) IS NOT 'integer'` clause in `question_labels_validate_on_insert`
+  is an equivalent mutant.** This was checked by execution, not assumed:
+  - `'200'`, `200.0`, `'200.0'`, `' 200 '` and `'2e2'` are all stored as INTEGER by column
+    affinity before the trigger runs.
+  - A BLOB never equals an integer `question_id`, so the existence clause refuses it anyway.
+
+  The clause stays to state the intent.
+
+**Properties.**
+- **Near-miss coverage:** near misses are enumerated exhaustively, not sampled. That is at least
+  30 keys and at least 60 values, covering case, surrounding whitespace, a separator change,
+  plural or truncated forms, NFKD, accents, fullwidth letters, Cyrillic, Greek and other
+  lookalikes, and another set's or another key's word.
+- **Writer and reader reach:** a derandomized 1,500-draw reach test asserts two things:
+  - every writer refusal is reached;
+  - every mutated argument both writes and refuses (except `registry` and `document_id`, which
+    have only one valid value).
+
+  The reader's reach test asserts that each column it judges is both refused and, with a
+  legitimate replacement, read.
+- **A reach-test bug found on the first run:** the corrupted row reused the original
+  `labelling_id`, so 022's agreement and UNIQUE clauses refused nearly every corruption before
+  the reader saw it. The test gives the corrupted row its own labelling.
+
+### Review
+
+**Round 1 (`31e1a5c`): APPROVE, no blockers.** Three non-blocking observations. All three were
+reproduced by execution on `31e1a5c` before any fix. The owner chose to fix all three on the
+branch and run round 2 (2026-12-03): `022` is not yet on master, and tightening a trigger after
+merge would cost a migration of its own.
+
+1. **The trigger admitted shapes the reader refuses.** Reproduced with three direct SQL inserts,
+   each admitted and then refused by the reader:
+   - a program version of only U+00A0 (non-breaking space);
+   - a 64-hex digest followed by `\0junk`, which SQLite's `length()` measures as 64 because it
+     stops at the NUL;
+   - `created_at_utc = 'yesterday'`.
+
+   **Fix: the trigger now checks every shape the reader checks, using the reader's own
+   definitions.**
+   - Blank means Python's `str.strip()`: all 29 `str.isspace()` code points, spelled as `char()`
+     lists that `test_the_migrations_whitespace_set_is_pythons` re-derives.
+   - No NUL in any text column, detected through `CAST(x AS BLOB)`.
+   - Labeller strings carry no surrounding whitespace.
+   - The digest is 64 bytes long and contains no NUL.
+   - `created_at_utc` must be the writer's fixed-width form and a real time:
+     - SQLite's `datetime()` turns 30 February into 2 March and admits hour 24 and year 0, so the
+       date must survive `datetime()` unchanged, year 0 is refused, and hour, minute and second
+       are bounded explicitly;
+     - the reader's regex now uses `[0-9]`, because `\d` matches every Unicode decimal digit.
+
+   **Verification:**
+   - A **parity property** (`test_the_trigger_admits_a_shape_exactly_when_the_reader_does`, plus a
+     1,500-draw reach test) checks six columns. For each, the trigger admits a drawn value
+     exactly when `_verified` accepts it, and every column reaches both outcomes.
+   - Run against the round-1 `022`, the property **fails** at once: the trigger admits a labeller
+     string of `'\t 1.0'` that the reader refuses.
+   - 16 new mutants against the new clauses and the two Python fixes were all killed.
+   - Some of the round-1 mutant patterns targeted SQL that the rewrite replaced. The clauses
+     those mutants removed are still covered by the unit tests named above.
+2. **Constructing `LabelRegistry((None,))` directly** made the readers raise `AttributeError`.
+   **Fix:** `LabelRegistry.__post_init__` now applies the factory's rules (a tuple of
+   `LabelSetVersion` entries, each (name, version) once, each name on one subject), and
+   `build_registry` only sorts. A test covers direct construction.
+3. **`SCHEMA.md`'s export contract still said "all eighteen tables".** Now twenty.
+
+**Round 2 (`de910c1`): CHANGES REQUESTED, one blocker, which the round-1 remediation introduced.**
+All three round-1 items are closed.
+
+**B1: 022 refused every label in a UTF-16 ledger.** Reproduced on `de910c1` with UTF-16le and
+UTF-16be ledgers: a valid label is refused, while UTF-8 writes it.
+
+The cause is the round-1 NUL test, `instr(CAST(x AS BLOB), x'00')`, and the BLOB-length checks
+on the digest and timestamp. In UTF-16 every ASCII character carries a zero byte, so those checks
+refused all text.
+
+**Reach.** The live ledger is UTF-8 (`PRAGMA encoding`, read-only), and `ledger.py` never sets an
+encoding. So this program never creates a UTF-16 ledger. It was fixed anyway: the fix is small,
+and it makes `022` mean the same in every encoding SQLite has.
+
+**Fix.** The trigger now reads characters, never bytes:
+- NUL is detected with `instr(x, char(0))`. Measured identical in UTF-8, UTF-16le and UTF-16be,
+  including a NUL after a full 64-character digest.
+- The digest's length is checked with `length(x)` and a separate NUL test.
+- The timestamp's length clause is gone. The anchored GLOB already fixes the length, and its
+  mutant survived as equivalent.
+
+**Verification:**
+- The parity property and its reach test run on a module ledger for **each** of the three
+  encodings.
+- A new unit test, for each encoding, writes and reads back a document label and a question label,
+  and checks that the round-1 malformed shapes (plus an embedded NUL) are refused.
+- Against `de910c1`'s SQL, exactly the six UTF-16 cases fail and the UTF-8 cases pass.
+- Mutants on the rewritten clauses: 7 of 7 killed. The eighth, the timestamp length clause,
+  survived as equivalent and was removed.
+
+**Round 3 (`edf14f4`): APPROVE, no blockers and no observations.** All round-1 and round-2
+findings were confirmed closed. The reviewer re-ran B1 on `de910c1` and on the reviewed commit,
+in all three encodings.
+
+**AC3 on the live ledger (2026-12-03, before merge).** The live ledger was copied with the SQLite
+backup API from a read-only connection; the copy was written to scratch, so the live file was
+only read. The copy: `integrity_check` ok, schema 21, UTF-8. The same before-and-after comparison
+as the AC3 test (`_existing_state`) was run over every existing `sqlite_master` object (118), every
+existing table's rows (75,190), each run's packet hash (752) and each record's hash and stamped
+packet digest (359). The copy was then upgraded to 22, and **all of it was unchanged**. Both new
+tables are present.
