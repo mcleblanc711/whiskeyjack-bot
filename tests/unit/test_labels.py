@@ -52,6 +52,7 @@ from whiskeyjack_bot.labels import (
     Labeller,
     LabelSetVersion,
     StoredLabelling,
+    _verified,
     append_document_labels,
     append_question_labels,
     build_registry,
@@ -625,6 +626,98 @@ def test_the_reader_refuses_a_stored_row_the_registry_does_not_admit(
     assert _sanitized(caught.value)
 
 
+_GOOD_ROW = (
+    "label-1",
+    "labelling-1",
+    "doc-1",
+    "fixture_publisher",
+    1,
+    "class",
+    "wire",
+    "direct 1.0.0",
+    None,
+    None,
+    "2026-12-03T12:00:00.000000+00:00",
+)
+
+
+def _variant(**changes: object) -> tuple[object, ...]:
+    names = (
+        "label_id",
+        "labelling_id",
+        "subject_id",
+        "label_set",
+        "version",
+        "key",
+        "value",
+        "program",
+        "model",
+        "sha",
+        "created",
+    )
+    row = dict(zip(names, _GOOD_ROW, strict=True))
+    row.update(changes)
+    return tuple(row.values())
+
+
+_INCOHERENT_LABELLINGS = {
+    # Each is a pair of rows SQLite would never hand back (022's agreement and UNIQUE clauses
+    # refuse them), so only a direct call reaches these checks. They stay because the reader's
+    # contract is that stored values are untrusted, not that the trigger was always present.
+    "second-row-other-subject": [
+        _GOOD_ROW,
+        _variant(label_id="label-2", subject_id="doc-2", key="region", value="foreign"),
+    ],
+    "second-row-other-labeller": [
+        _GOOD_ROW,
+        _variant(label_id="label-2", program="other 1.0", key="region", value="foreign"),
+    ],
+    "second-row-other-time": [
+        _GOOD_ROW,
+        _variant(
+            label_id="label-2",
+            created="2026-12-03T12:00:01.000000+00:00",
+            key="region",
+            value="foreign",
+        ),
+    ],
+    "second-row-bool-version": [
+        _GOOD_ROW,
+        _variant(label_id="label-2", version=True, key="region", value="foreign"),
+    ],
+    "repeated-key": [_GOOD_ROW, _variant(label_id="label-2", value="local")],
+    "repeated-label-id": [_GOOD_ROW, _variant(key="region", value="foreign")],
+    "no-rows": [],
+}
+
+
+@pytest.mark.parametrize(
+    "rows", list(_INCOHERENT_LABELLINGS.values()), ids=list(_INCOHERENT_LABELLINGS)
+)
+def test_the_verifier_refuses_rows_that_are_not_one_coherent_labelling(
+    rows: list[tuple[object, ...]],
+) -> None:
+    assert _verified("document", [_GOOD_ROW], REGISTRY).as_dict() == {"class": "wire"}
+    with pytest.raises(LabelError) as caught:
+        _verified("document", rows, REGISTRY)  # type: ignore[arg-type]
+    assert str(caught.value) == "a stored labelling does not verify against the label registry"
+    assert _sanitized(caught.value)
+
+
+def test_the_verifier_refuses_a_set_of_the_other_subject() -> None:
+    """The reader's query only asks for sets of its own subject; the verifier holds it anyway."""
+    question_row = _variant(
+        subject_id=RUN_ONLY_QUESTION, label_set="fixture_form", key="form", value="other"
+    )
+    assert _verified("question", [question_row], REGISTRY).subject_id == RUN_ONLY_QUESTION
+    with pytest.raises(LabelError, match="does not verify against the label registry"):
+        _verified(
+            "document",
+            [_variant(subject_id="doc-1", label_set="fixture_form", key="form", value="other")],
+            REGISTRY,
+        )
+
+
 # ── the registry ────────────────────────────────────────────────────────────
 
 
@@ -675,6 +768,12 @@ _BAD_VERSIONS: dict[str, tuple[Any, ...]] = {
 def test_a_malformed_set_version_is_refused_as_label_error(arguments: tuple[Any, ...]) -> None:
     with pytest.raises(LabelError):
         label_set_version(*arguments)
+
+
+def test_a_duplicate_value_is_named_as_a_typo_not_collapsed() -> None:
+    """The builder's own message, not the canonical-form check's that would also refuse it."""
+    with pytest.raises(LabelError, match="^a label key's values must be distinct$"):
+        label_set_version("fixture", 1, "document", {"k": ["v", "v"]})
 
 
 def test_a_set_version_built_directly_must_already_be_canonical() -> None:
