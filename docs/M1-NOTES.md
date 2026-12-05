@@ -18778,13 +18778,42 @@ switch.
   - What a `length` stop would do: the existing repair and failure paths handle it (M1-351). It
     would not be silent.
 - **The BYOK upstream.** Live calls settle as `upstream_byok`, so they bill to the owner's own
-  provider key. That key must be entitled to the new model, and only a real call proves it.
+  provider key, which must be entitled to the new model. *Closed by the smoke run below.*
+
+### Smoke run before merge (owner-approved, 2026-12-05)
+
+A one-arm replay (M5-806) ran on the only three scored records the 2026-11-18 bound admits:
+- 46877 (numeric);
+- 46878 (discrete);
+- 46879 (numeric).
+
+Run details:
+- Spec `data/experiments/smoke-m1-412.json`, arm `106e6858…`, run `98c3bfbb…`.
+- Store `data/experiments/arms.sqlite3`; the live ledger was opened read-only and nothing was
+  posted.
+- Ceiling $2, chosen by the owner over the one-record $1 option.
+- The dry run first: 3 selected, 3 passed the fidelity gate, none excluded, $0 spent.
+
+| Completion tokens | Reasoning tokens | Prompt tokens | `finish_reason` | Upstream cost (USD) |
+| --- | --- | --- | --- | --- |
+| 1,513 | 318 | 7,055 | `stop` | 0.1095 |
+| 1,843 | 781 | 8,546 | `stop` | 0.1376 |
+| 2,020 | 817 | 7,730 | `stop` | 0.1581 |
+
+Results:
+- All three calls were at `high` effort and billed `is_byok: true`, so the owner's upstream key
+  serves GPT-6.2 Astra and the "BYOK upstream" risk above is closed.
+- 3 forecasts, 0 generation failures. The arm spent **$0.405** (405,268 µUSD), about $0.135 a
+  call, against GPT-6 Astra's live average of about $0.21.
+- Peak completion is 2,020 of 6,000, against GPT-6 Astra's 3,941 over the last 80 live calls.
+
+Three responses are not a distribution, so the length risk stays standing until the first live
+polls. They are, though, all well inside the ceiling.
 
 ### Live switch
 
 *To be filled in at deploy:*
-- the smoke call's usage and cost;
 - the backup path;
 - the merge commit;
-- the re-enabled activation's budget;
+- the re-enabled activation (owner decision 2026-12-05: **$40**);
 - the first poll's `model_name`.
