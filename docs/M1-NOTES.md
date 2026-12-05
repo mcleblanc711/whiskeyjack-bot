@@ -18687,3 +18687,178 @@ as the AC3 test (`_existing_state`) was run over every existing `sqlite_master` 
 existing table's rows (75,190), each run's packet hash (752) and each record's hash and stamped
 packet digest (359). The copy was then upgraded to 22, and **all of it was unchanged**. Both new
 tables are present.
+
+## M1-412 — the tournament forecaster on GPT-6.2 Astra
+
+**What shipped.**
+- `forecast/priced.py` registers `openrouter/openai/gpt-6.2-astra` as
+  `PricedModel("openai/gpt-6.2-astra", 8, 40)`.
+- It records the model's in-service instant as `2026-11-18T00:00Z`.
+- `config/tournament.yaml` names it, and the README's model paragraph says so.
+
+M1-408's mechanism needed no change: the ID, `max_price` and the reservation all come from the one
+registry entry.
+
+### Decision — a straight swap with no live arm, and why
+
+This was the owner's decision on 2026-12-05. A comparison could not be run first:
+- **Replay is blocked.** D62 refuses a model on any question that opened before the model was in
+  service, and on 2026-12-05 only 3 questions forecast since 2026-11-18 had been scored.
+- **A live arm costs time.** A paired arm beside the live forecast would take weeks to read, and
+  the owner chose not to wait.
+
+The swap stays measurable after the fact: M5-810 is a retroactive replay of GPT-6 Astra on those
+same post-2026-11-18 questions.
+
+### Decision — 8/40, read from the listing on 2026-12-05
+
+OpenRouter's `/api/v1/models/openai/gpt-6.2-astra/endpoints` lists these endpoints:
+
+| Endpoint | Price per M tokens (in/out) |
+| --- | --- |
+| OpenAI | 8/40 |
+| Azure | 8/40 |
+| Google Vertex | 8/40 |
+| Amazon Bedrock | 8/40 |
+| OpenAI `fast` | 16/80 |
+| OpenAI `ultrafast` | 24/120 |
+
+Every endpoint supports `reasoning` and allows up to 128,000 completion tokens. A `max_price` of
+8/40 excludes the two pricier tiers, the same choice M1-408 made for Astra.
+
+The prices are ints, as M1-408's are, so the body renders `"prompt": 8` (a float would render
+`8.0`).
+
+The reservation for the same messages is exactly `0.8 ×` Astra's, plus one byte of input at
+$8/M. The 6.2 request is one byte longer: its ID adds two bytes and its prices are one byte
+shorter. A property test asserts this.
+
+### Decision — in service from the end of the listing's `created` day
+
+The listing's `created` stamp is `2026-11-17T18:00:23Z`. The bound is the end of that day, the
+same conservative rule as Astra's. An earlier provider release only makes the bound stricter.
+
+### Deviation
+
+None from the ACs **as amended after review round 1**. AC1 as filed in PR #170 ("0.8 times Astra's") was not met. The owner amended its wording to the estimator's byte bound; see round 1 below.
+
+### Rejected — re-pricing Sol here, and why not
+
+Sol's registered price of 2/10 is stale: on 2026-12-05 OpenRouter listed `openai/gpt-5.6-sol` at
+5/30. So a Sol request's `max_price` sits below every endpoint.
+
+Fixing it changes Sol's request bytes, and with them its pinned digest. That is a separate change
+with its own reason, so it is **M1-413**. Sol is not live and has no in-service instant, so no
+live or replay path reaches it today.
+
+Sol and GPT-6 Astra both stay registered with unchanged prices. Their pinned digests in
+`test_experiment_seams.py` and their reservation literals in `test_reasoning_effort.py` did not
+move.
+
+### Rejected — a live paired arm
+
+A labelled live arm (021 `forecast_arms`) running 6.2 beside the submitted 6-Astra forecast was
+weighed and declined by the owner. It would cost about $30 a month and weeks of waiting before a
+switch.
+
+### Deferred (do not read the absence as an omission)
+
+- **M1-413:** Sol's re-price, above.
+- **M5-810:** the retroactive replay. It runs once at least 60 post-2026-11-18 questions are
+  scored, under an experiment-store ceiling the owner approves.
+
+### Standing risk — not verifiable offline
+
+- **Reasoning length against `MAX_OUTPUT_TOKENS`.**
+  - What we measured on 6-Astra: the last 80 `model_response` events (all `high` effort, all
+    `is_byok: true`) used at most **3,941** completion tokens of the 6,000 ceiling. Their
+    reasoning tokens were 838–2,070.
+  - What we don't know: 6.2's usage at `high` effort. The pre-merge smoke call (below) measures
+    one response, and the first live polls measure more.
+  - What a `length` stop would do: the existing repair and failure paths handle it (M1-351). It
+    would not be silent.
+- **The BYOK upstream.** Live calls settle as `upstream_byok`, so they bill to the owner's own
+  provider key, which must be entitled to the new model. *Closed by the smoke run below.*
+
+### Smoke run before merge (owner-approved, 2026-12-05)
+
+A one-arm replay (M5-806) ran on the only three scored records the 2026-11-18 bound admits:
+- 46877 (numeric);
+- 46878 (discrete);
+- 46879 (numeric).
+
+Run details:
+- Spec `data/experiments/smoke-m1-412.json`, arm `106e6858…`, run `98c3bfbb…`.
+- Store `data/experiments/arms.sqlite3`; the live ledger was opened read-only and nothing was
+  posted.
+- Ceiling $2, chosen by the owner over the one-record $1 option.
+- The dry run first: 3 selected, 3 passed the fidelity gate, none excluded, $0 spent.
+
+| Completion tokens | Reasoning tokens | Prompt tokens | `finish_reason` | Upstream cost (USD) |
+| --- | --- | --- | --- | --- |
+| 1,513 | 318 | 7,055 | `stop` | 0.1095 |
+| 1,843 | 781 | 8,546 | `stop` | 0.1376 |
+| 2,020 | 817 | 7,730 | `stop` | 0.1581 |
+
+Results:
+- All three calls were at `high` effort and billed `is_byok: true`, so the owner's upstream key
+  serves GPT-6.2 Astra and the "BYOK upstream" risk above is closed.
+- 3 forecasts, 0 generation failures. The arm spent **$0.405** (405,268 µUSD), about $0.135 a
+  call, against GPT-6 Astra's live average of about $0.21.
+- Peak completion is 2,020 of 6,000, against GPT-6 Astra's 3,941 over the last 80 live calls.
+
+Three responses are not a distribution, so the length risk stays standing until the first live
+polls. They are, though, all well inside the ceiling.
+
+### Review round 1 (`4c80d8f`): CHANGES REQUESTED, one blocker
+
+**B1: the reservation is not exactly 0.8× Astra's.** This was reproduced before any change.
+
+| Model | Reservation for `PINNED_MESSAGES` (µUSD) |
+| --- | --- |
+| Astra | 343,910 |
+| 0.8 × Astra | 275,128 |
+| GPT-6.2 Astra | 275,136 |
+
+The finding is correct against the AC as filed ("0.8 times Astra's for the same request"). The
+filed wording was wrong, not the estimator:
+- `reservation_estimate_usd` bounds input by **every** byte of the request body, for every
+  registered model.
+- The 6.2 body is one byte longer, so it is charged one byte at $8/M (8 µUSD).
+- The property test already asserted exactly that relation. The AC was looser than the test, in
+  the wrong direction.
+
+The reviewer suggested excluding the routing-metadata byte for 6.2. That adds a per-model branch
+to the estimator and stops the reservation being a strict byte bound, which is the property M1-408
+built it on.
+
+**Owner decision (2026-12-05):** amend AC1, not the estimator. The row now reads: at least 0.8×
+Astra's and strictly below it, exactly 0.8× plus the 6.2 request's extra bytes at its input
+price. `test_gpt_6_2_astra_holds_four_fifths_of_astra_plus_its_extra_byte` now checks it on the
+real reservation path the reviewer used, alongside the existing property.
+
+**Observation: the third smoke call cost more than the list rates.** Explained by
+`usage.cost_details`; it is not routing.
+- Its completion cost is exactly 2,020 × $40/M.
+- Its prompt cost, $0.077294, is 7,727 cache-**write** tokens at $10/M (1.25× the input price)
+  plus 3 tokens at $8/M.
+- The other two calls came in under list because they read from the cache.
+
+The reservation still covers this by a wide margin. It bounds input by request **bytes** (about 4
+per token) at $8/M, so its input term is about 3× the billed one. No change.
+
+### Review round 2 (`e4eb664`): APPROVE, no blockers
+
+- B1 is closed: the reviewer reproduced 343,910 and 275,136 µUSD, and confirmed that the amended
+  AC1 matches the shared estimator.
+- One wording note was raised and is fixed above: the Deviation entry now says "as amended", not
+  "as filed".
+- AC6 (re-enable and first poll) remains a deploy step.
+
+### Live switch
+
+*To be filled in at deploy:*
+- the backup path;
+- the merge commit;
+- the re-enabled activation (owner decision 2026-12-05: **$40**);
+- the first poll's `model_name`.
