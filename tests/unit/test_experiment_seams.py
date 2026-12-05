@@ -84,6 +84,10 @@ PINNED_DIGESTS = {
     "openrouter/openai/gpt-6-astra": (
         "b2103213bf739c9a7015c6f227406a69055369b89c8b1a65d7db0e647bd2716e"
     ),
+    # M1-412: pinned when GPT-6.2 Astra was registered. The two above did not move with it.
+    "openrouter/openai/gpt-6.2-astra": (
+        "3d51fc2d8599edc727eafbbc3066d9caa4b563301aee7ff6a974f17ea931dfc1"
+    ),
 }
 
 
@@ -103,6 +107,15 @@ def test_sols_registered_prices_render_as_integers() -> None:
     body = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-5.6-sol"])
     rendered = json.dumps(body["provider"]["max_price"], sort_keys=True)
     assert rendered == '{"completion": 10, "prompt": 2}'
+
+
+def test_gpt_6_2_astra_pins_its_id_and_integer_prices() -> None:
+    """M1-412: 8/40 renders as ints, like M1-408's entries, and excludes the 16/80 and 24/120
+    tiers by being the ceiling OpenRouter may route at."""
+    body = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-6.2-astra"])
+    assert body["model"] == "openai/gpt-6.2-astra"
+    rendered = json.dumps(body["provider"]["max_price"], sort_keys=True)
+    assert rendered == '{"completion": 40, "prompt": 8}'
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -137,9 +150,12 @@ def test_the_priced_client_sends_the_live_effort_unless_told_otherwise(
         PricedClient(_priced_config(gen_config), reasoning_effort="max")  # type: ignore[arg-type]
 
 
-def test_only_astra_has_an_in_service_instant() -> None:
+def test_the_in_service_instants_are_exactly_the_recorded_ones() -> None:
+    """Astra from M1-408's listing read; GPT-6.2 Astra (M1-412) from the end of its listing's
+    `created` day. Sol stays absent, so a Sol arm is still refused for every question."""
     assert MODEL_IN_SERVICE == {
-        "openrouter/openai/gpt-6-astra": datetime(2026, 9, 11, tzinfo=timezone.utc)
+        "openrouter/openai/gpt-6-astra": datetime(2026, 9, 11, tzinfo=timezone.utc),
+        "openrouter/openai/gpt-6.2-astra": datetime(2026, 11, 18, tzinfo=timezone.utc),
     }
     assert set(MODEL_IN_SERVICE) <= set(PRICED_MODELS)
 

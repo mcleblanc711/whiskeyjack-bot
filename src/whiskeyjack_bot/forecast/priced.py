@@ -81,9 +81,15 @@ class PricedModel:
 # Written as ints deliberately: the request renders `"max_price":{"prompt":2,...}` exactly as
 # Launch's literal did, so a Sol request's digest -- and with it every `model_started` /
 # `model_completed` cache scope already in a live ledger -- is unchanged by this refactor.
+# GPT-6.2 Astra (M1-412): read from the same listing on 2026-12-05 at 8/40 on its base endpoints
+# (OpenAI, Azure, Vertex, Bedrock); max_price 8/40 excludes OpenAI's fast (16/80) and ultrafast
+# (24/120) tiers. Sol and Astra stay registered at their 2026-09-10 prices so their request bytes
+# do not move: stored records and replay arms name them. (Sol's listing has since risen to 5/30,
+# so a Sol call now finds no route under its max_price; M1-413.)
 PRICED_MODELS: Final[dict[str, PricedModel]] = {
     "openrouter/openai/gpt-5.6-sol": PricedModel("openai/gpt-5.6-sol", 2, 10),
     "openrouter/openai/gpt-6-astra": PricedModel("openai/gpt-6-astra", 10, 50),
+    "openrouter/openai/gpt-6.2-astra": PricedModel("openai/gpt-6.2-astra", 8, 40),
 }
 
 
@@ -94,8 +100,11 @@ PRICED_MODELS: Final[dict[str, PricedModel]] = {
 # of that day is the conservative bound (an earlier provider release only makes it stricter).
 # Sol is deliberately absent: no date has been recorded for it, so a Sol arm is refused for every
 # question rather than admitted on a guess. A model missing here is refused, never defaulted.
+# GPT-6.2 Astra (M1-412): the listing's `created` stamp is 2026-11-17T18:00:23Z, read on
+# 2026-12-05; the end of that day is the bound, by the same rule.
 MODEL_IN_SERVICE: Final[dict[str, datetime]] = {
     "openrouter/openai/gpt-6-astra": datetime(2026, 9, 11, tzinfo=timezone.utc),
+    "openrouter/openai/gpt-6.2-astra": datetime(2026, 11, 18, tzinfo=timezone.utc),
 }
 
 

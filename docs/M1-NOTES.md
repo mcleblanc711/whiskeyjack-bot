@@ -18687,3 +18687,104 @@ as the AC3 test (`_existing_state`) was run over every existing `sqlite_master` 
 existing table's rows (75,190), each run's packet hash (752) and each record's hash and stamped
 packet digest (359). The copy was then upgraded to 22, and **all of it was unchanged**. Both new
 tables are present.
+
+## M1-412 — the tournament forecaster on GPT-6.2 Astra
+
+**What shipped.**
+- `forecast/priced.py` registers `openrouter/openai/gpt-6.2-astra` as
+  `PricedModel("openai/gpt-6.2-astra", 8, 40)`.
+- It records the model's in-service instant as `2026-11-18T00:00Z`.
+- `config/tournament.yaml` names it, and the README's model paragraph says so.
+
+M1-408's mechanism needed no change: the ID, `max_price` and the reservation all come from the one
+registry entry.
+
+### Decision — a straight swap with no live arm, and why
+
+This was the owner's decision on 2026-12-05. A comparison could not be run first:
+- **Replay is blocked.** D62 refuses a model on any question that opened before the model was in
+  service, and on 2026-12-05 only 3 questions forecast since 2026-11-18 had been scored.
+- **A live arm costs time.** A paired arm beside the live forecast would take weeks to read, and
+  the owner chose not to wait.
+
+The swap stays measurable after the fact: M5-810 is a retroactive replay of GPT-6 Astra on those
+same post-2026-11-18 questions.
+
+### Decision — 8/40, read from the listing on 2026-12-05
+
+OpenRouter's `/api/v1/models/openai/gpt-6.2-astra/endpoints` lists these endpoints:
+
+| Endpoint | Price per M tokens (in/out) |
+| --- | --- |
+| OpenAI | 8/40 |
+| Azure | 8/40 |
+| Google Vertex | 8/40 |
+| Amazon Bedrock | 8/40 |
+| OpenAI `fast` | 16/80 |
+| OpenAI `ultrafast` | 24/120 |
+
+Every endpoint supports `reasoning` and allows up to 128,000 completion tokens. A `max_price` of
+8/40 excludes the two pricier tiers, the same choice M1-408 made for Astra.
+
+The prices are ints, as M1-408's are, so the body renders `"prompt": 8` (a float would render
+`8.0`).
+
+The reservation for the same messages is exactly `0.8 ×` Astra's, plus one byte of input at
+$8/M. The 6.2 request is one byte longer: its ID adds two bytes and its prices are one byte
+shorter. A property test asserts this.
+
+### Decision — in service from the end of the listing's `created` day
+
+The listing's `created` stamp is `2026-11-17T18:00:23Z`. The bound is the end of that day, the
+same conservative rule as Astra's. An earlier provider release only makes the bound stricter.
+
+### Deviation
+
+None. The ACs as filed in PR #170 hold.
+
+### Rejected — re-pricing Sol here, and why not
+
+Sol's registered price of 2/10 is stale: on 2026-12-05 OpenRouter listed `openai/gpt-5.6-sol` at
+5/30. So a Sol request's `max_price` sits below every endpoint.
+
+Fixing it changes Sol's request bytes, and with them its pinned digest. That is a separate change
+with its own reason, so it is **M1-413**. Sol is not live and has no in-service instant, so no
+live or replay path reaches it today.
+
+Sol and GPT-6 Astra both stay registered with unchanged prices. Their pinned digests in
+`test_experiment_seams.py` and their reservation literals in `test_reasoning_effort.py` did not
+move.
+
+### Rejected — a live paired arm
+
+A labelled live arm (021 `forecast_arms`) running 6.2 beside the submitted 6-Astra forecast was
+weighed and declined by the owner. It would cost about $30 a month and weeks of waiting before a
+switch.
+
+### Deferred (do not read the absence as an omission)
+
+- **M1-413:** Sol's re-price, above.
+- **M5-810:** the retroactive replay. It runs once at least 60 post-2026-11-18 questions are
+  scored, under an experiment-store ceiling the owner approves.
+
+### Standing risk — not verifiable offline
+
+- **Reasoning length against `MAX_OUTPUT_TOKENS`.**
+  - What we measured on 6-Astra: the last 80 `model_response` events (all `high` effort, all
+    `is_byok: true`) used at most **3,941** completion tokens of the 6,000 ceiling. Their
+    reasoning tokens were 838–2,070.
+  - What we don't know: 6.2's usage at `high` effort. The pre-merge smoke call (below) measures
+    one response, and the first live polls measure more.
+  - What a `length` stop would do: the existing repair and failure paths handle it (M1-351). It
+    would not be silent.
+- **The BYOK upstream.** Live calls settle as `upstream_byok`, so they bill to the owner's own
+  provider key. That key must be entitled to the new model, and only a real call proves it.
+
+### Live switch
+
+*To be filled in at deploy:*
+- the smoke call's usage and cost;
+- the backup path;
+- the merge commit;
+- the re-enabled activation's budget;
+- the first poll's `model_name`.
