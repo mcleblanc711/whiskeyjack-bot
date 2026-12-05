@@ -18740,7 +18740,7 @@ same conservative rule as Astra's. An earlier provider release only makes the bo
 
 ### Deviation
 
-None. The ACs as filed in PR #170 hold.
+None from the ACs **as amended after review round 1**. AC1 as filed in PR #170 ("0.8 times Astra's") was not met. The owner amended its wording to the estimator's byte bound; see round 1 below.
 
 ### Rejected — re-pricing Sol here, and why not
 
@@ -18846,6 +18846,14 @@ real reservation path the reviewer used, alongside the existing property.
 
 The reservation still covers this by a wide margin. It bounds input by request **bytes** (about 4
 per token) at $8/M, so its input term is about 3× the billed one. No change.
+
+### Review round 2 (`e4eb664`): APPROVE, no blockers
+
+- B1 is closed: the reviewer reproduced 343,910 and 275,136 µUSD, and confirmed that the amended
+  AC1 matches the shared estimator.
+- One wording note was raised and is fixed above: the Deviation entry now says "as amended", not
+  "as filed".
+- AC6 (re-enable and first poll) remains a deploy step.
 
 ### Live switch
 
