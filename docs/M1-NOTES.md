@@ -18810,6 +18810,43 @@ Results:
 Three responses are not a distribution, so the length risk stays standing until the first live
 polls. They are, though, all well inside the ceiling.
 
+### Review round 1 (`4c80d8f`): CHANGES REQUESTED, one blocker
+
+**B1: the reservation is not exactly 0.8× Astra's.** This was reproduced before any change.
+
+| Model | Reservation for `PINNED_MESSAGES` (µUSD) |
+| --- | --- |
+| Astra | 343,910 |
+| 0.8 × Astra | 275,128 |
+| GPT-6.2 Astra | 275,136 |
+
+The finding is correct against the AC as filed ("0.8 times Astra's for the same request"). The
+filed wording was wrong, not the estimator:
+- `reservation_estimate_usd` bounds input by **every** byte of the request body, for every
+  registered model.
+- The 6.2 body is one byte longer, so it is charged one byte at $8/M (8 µUSD).
+- The property test already asserted exactly that relation. The AC was looser than the test, in
+  the wrong direction.
+
+The reviewer suggested excluding the routing-metadata byte for 6.2. That adds a per-model branch
+to the estimator and stops the reservation being a strict byte bound, which is the property M1-408
+built it on.
+
+**Owner decision (2026-12-05):** amend AC1, not the estimator. The row now reads: at least 0.8×
+Astra's and strictly below it, exactly 0.8× plus the 6.2 request's extra bytes at its input
+price. `test_gpt_6_2_astra_holds_four_fifths_of_astra_plus_its_extra_byte` now checks it on the
+real reservation path the reviewer used, alongside the existing property.
+
+**Observation: the third smoke call cost more than the list rates.** Explained by
+`usage.cost_details`; it is not routing.
+- Its completion cost is exactly 2,020 × $40/M.
+- Its prompt cost, $0.077294, is 7,727 cache-**write** tokens at $10/M (1.25× the input price)
+  plus 3 tokens at $8/M.
+- The other two calls came in under list because they read from the cache.
+
+The reservation still covers this by a wide margin. It bounds input by request **bytes** (about 4
+per token) at $8/M, so its input term is about 3× the billed one. No change.
+
 ### Live switch
 
 *To be filled in at deploy:*
