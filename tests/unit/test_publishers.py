@@ -298,3 +298,54 @@ def test_registrable_domain(host: object, expected: str | None) -> None:
 
 def test_the_registry_imports_the_vocabulary_it_validates_against() -> None:
     assert LABEL_REGISTRY.get("publisher_class", 1) is PUBLISHER_CLASS_V1
+
+
+# ── review round 1, B2: a repeated YAML key and an A-label IDNA refuses ────────────────────
+
+_HEADER = "schema_version: 1\nregistry_version: 1\nlabel_set_version: 1\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # Inside one entry: PyYAML kept the last value, so `credible` was never validated.
+        _HEADER
+        + "entries:\n  - domain: apnews.com\n    publisher_class: credible\n"
+        + "    publisher_class: wire\n",
+        # A repeated domain key inside one entry.
+        _HEADER + f"entries:\n  - domain: {SECRET}\n    domain: apnews.com\n"
+        "    publisher_class: wire\n",
+        # At the top level: the second registry_version silently won.
+        "schema_version: 1\nregistry_version: 1\nregistry_version: 2\nlabel_set_version: 1\n"
+        "entries:\n  - {domain: apnews.com, publisher_class: wire}\n",
+    ],
+    ids=["entry-class", "entry-domain", "top-level"],
+)
+def test_a_repeated_key_is_refused_without_echoing_it(tmp_path: Path, body: str) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text(body, encoding="utf-8")
+    with pytest.raises(PublisherRegistryError) as raised:
+        load_registry(path)
+    message = str(raised.value)
+    assert "repeats a key" in message
+    for value in ("credible", SECRET, "registry_version: 2"):
+        assert value not in message
+    assert raised.value.__cause__ is None
+
+
+@pytest.mark.parametrize("domain", ["xn--a.com", "xn--zz.org"])
+def test_a_domain_idna_refuses_is_refused(domain: str) -> None:
+    error = _refused(_file(entries=_entries((domain, "wire"))), slug="publisher_domain_not_idna")
+    assert domain not in str(error)
+
+
+def test_a_valid_idn_entry_is_accepted() -> None:
+    registry = build_registry(
+        _file(entries=_entries(("xn--80aswg.xn--p1ai", "official"))), sha256=SHA
+    )
+    assert registry.class_of("xn--80aswg.xn--p1ai") == "official"
+
+
+def test_every_committed_entry_survives_the_strict_loader() -> None:
+    """The loader the committed file is read with is the strict one; it still loads whole."""
+    assert len(load_registry(COMMITTED).classes) == 575

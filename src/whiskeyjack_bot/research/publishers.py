@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+import idna
 import yaml
 from pydantic import Field, ValidationError, field_validator, model_validator
 
@@ -117,6 +118,45 @@ def registrable_domain(value: object) -> str | None:
         return None
 
 
+def _is_idna_hostname(value: str) -> bool:
+    """Whether IDNA 2008 accepts ``value`` and encodes it to exactly itself. Total."""
+    try:
+        return bool(idna.encode(value).decode("ascii") == value)
+    except (idna.IDNAError, UnicodeError):
+        return False
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that refuses a mapping with a repeated key (review round 1, B2).
+
+    PyYAML keeps the last of two equal keys, so ``publisher_class: credible`` followed by
+    ``publisher_class: wire`` in one entry reached validation as a valid ``wire``: the
+    first value was never seen. A repeated key anywhere in the file is refused instead.
+    """
+
+
+class _DuplicateKey(Exception):
+    """A mapping in the registry repeats a key. Carries nothing: the key is not echoed."""
+
+
+def _construct_unique_mapping(
+    loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    seen: list[Any] = []
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise _DuplicateKey
+        seen.append(key)
+    return loader.construct_mapping(node, deep=deep)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
 class PublisherEntry(_StrictModel):
     """One registrable domain and the one class of publisher it is."""
 
@@ -129,6 +169,14 @@ class PublisherEntry(_StrictModel):
         if not _DOMAIN.fullmatch(value):
             raise authored_error(
                 "publisher_domain_invalid", "must be a lowercase ASCII hostname in A-label form"
+            )
+        if not _is_idna_hostname(value):
+            # Review round 1, B2: ``xn--a.com`` passes the pattern, and the comparison helper
+            # falls back to the text when IDNA refuses it, so the suffix lookup returned it as
+            # its own key. An entry must be a hostname IDNA 2008 accepts and spells the same.
+            raise authored_error(
+                "publisher_domain_not_idna",
+                "must be a hostname IDNA 2008 accepts, spelled as its A-label",
             )
         if registrable_domain(value) != value:
             raise authored_error(
@@ -267,7 +315,11 @@ def load_registry(path: Path | str = DEFAULT_REGISTRY_PATH) -> PublisherRegistry
             [f"publisher registry {path} is not valid UTF-8 (detail withheld: it can echo content)"]
         ) from None
     try:
-        data: Any = yaml.safe_load(text)
+        data: Any = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 -- a SafeLoader
+    except _DuplicateKey:
+        raise PublisherRegistryError(
+            [f"publisher registry {path} repeats a key in one mapping (key withheld)"]
+        ) from None
     except Exception:
         # Deliberately broad and scoped to this one call, as in ``locales.load_registry``:
         # PyYAML's construction stage raises outside its own hierarchy, and several of those

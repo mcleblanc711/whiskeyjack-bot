@@ -76,11 +76,9 @@ from whiskeyjack_bot.forecast.record import ForecastRecordError, record_sha256
 from whiskeyjack_bot.forecast.schema import BinaryForecastResponse
 from whiskeyjack_bot.forecast.store import read_forecast_record, read_model_call
 from whiskeyjack_bot.labels import (
-    PUBLISHER_CLASS_KEY,
     PUBLISHER_CLASS_SET,
     UNLABELLED_CLASS,
     LabelError,
-    read_document_labels,
 )
 from whiskeyjack_bot.ledger import LEDGER_SCHEMA_VERSION, connect_readonly
 from whiskeyjack_bot.lifecycle import (
@@ -98,6 +96,10 @@ from whiskeyjack_bot.platform_scores import (
 )
 from whiskeyjack_bot.query.citations import claims_of, join_citations
 from whiskeyjack_bot.query.errors import LedgerQueryError
+from whiskeyjack_bot.research.document_labels import (
+    DocumentLabellingError,
+    current_publisher_class,
+)
 from whiskeyjack_bot.research.model import RetrievalProvider
 from whiskeyjack_bot.research.store import StoreError, canonical_sha256, load_stored_documents
 from whiskeyjack_bot.resolution import RESOLUTION_KINDS
@@ -1124,7 +1126,14 @@ def _wrap(call: Callable[[], Any], what: str) -> Any:
     """Run a collaborator's verified read, re-raising its own sanitized error as ours."""
     try:
         return call()
-    except (ForecastRecordError, LifecycleError, StoreError, LedgerQueryError, LabelError) as exc:
+    except (
+        ForecastRecordError,
+        LifecycleError,
+        StoreError,
+        LedgerQueryError,
+        LabelError,
+        DocumentLabellingError,
+    ) as exc:
         raise ReportError(f"{what}: {exc}") from None
 
 
@@ -1272,24 +1281,23 @@ def _category_order(category: tuple[int, str | None]) -> tuple[int, str]:
 def _publisher_class(connection: sqlite3.Connection, document_id: str) -> tuple[str, str | None]:
     """A stored, hash-matched document's class and the registry that gave it (M1-369).
 
-    Read through :func:`labels.read_document_labels`, the verified reader: the latest
-    ``publisher_class`` labelling at vocabulary version 1, whose value the reader has already
-    checked against the vocabulary. No labelling is ``unlabelled`` with no registry -- a
+    Read through :func:`document_labels.current_publisher_class`: every ``publisher_class``
+    labelling at vocabulary version 1 through the verified reader, each required to come from a
+    registry, and the one from the highest registry version is current (review round 1, B3 and
+    B4). A labelling from anything but a registry is a :class:`ReportError`. No labelling is
+    ``unlabelled`` with no registry -- a
     document the back-fill has not reached yet, in the same bucket as a domain the registry
     does not list.
     """
-    labelling = _wrap(
-        lambda: read_document_labels(
-            connection,
-            document_id,
-            PUBLISHER_CLASS_SET,
-            label_set_version=PUBLISHER_CLASS_LABEL_SET_VERSION,
+    current: tuple[str, str] | None = _wrap(
+        lambda: current_publisher_class(
+            connection, document_id, label_set_version=PUBLISHER_CLASS_LABEL_SET_VERSION
         ),
         "a document label",
     )
-    if labelling is None:
+    if current is None:
         return UNLABELLED, None
-    return labelling.as_dict()[PUBLISHER_CLASS_KEY], labelling.labeller.program_version
+    return current
 
 
 def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceFacts:

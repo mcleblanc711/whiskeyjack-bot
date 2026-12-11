@@ -17,17 +17,24 @@ exactly one question: ``research_documents.document_id`` is the primary key and 
 ``retrieval_run_id`` is NOT NULL, and a run carries one ``question_id``. So the pair is
 (document, its run's question), and that is what this module labels.
 
-**Two writers, one rule.** :func:`label_new_documents` runs on the persist path, after a run's
-documents commit, with the question in hand; :func:`backfill` labels everything stored, taking
-each question's text from its forecast records. Both call :func:`label_documents`, and both skip
-a document that a labelling by **the same labeller string** already labelled under that set. A
-second run therefore writes nothing, and a rerun with an older registry after a newer one also
-writes nothing -- it cannot become the latest labelling by timestamp. A new registry is a new
-labeller string, so it writes a new labelling, and the reader resolves the newest as current.
+**Two writers, one rule.** :func:`label_run_documents` is the worker's: ``tournament.run_once``
+calls it once per question, after the question's phases and their checkpoints, with the question
+in hand. :func:`backfill` labels everything stored, taking each question's text from its forecast
+records. Both call :func:`label_documents`, and both skip a document that a labelling by **the
+same labeller string** already labelled under that set, so a second run writes nothing. A new
+registry is a new labeller string, so it writes a new labelling.
 
-**The persist path cannot fail a poll.** Labels are a sidecar: nothing the forecast needs reads
-them, and the back-fill writes whatever the persist path missed. :func:`label_new_documents`
-catches everything, logs one constant line naming the exception class, and returns ``None``.
+**Which labelling is current.** :func:`current_publisher_class` ranks a document's
+``publisher_class`` labellings by **registry version**, then time, then labelling id (review
+round 1, B3). A backward clock step, or a stale checkout rerunning an older registry later,
+cannot make an older registry's class current. It also refuses a ``publisher_class`` labelling
+that was not written from a registry (B4).
+
+**The worker's labeller cannot fail a poll.** Labels are a sidecar: nothing the forecast needs
+reads them, and the back-fill writes whatever the worker missed. :func:`label_run_documents`
+runs outside the question's wall-clock phase, under a deadline of its own, catches everything
+(that deadline included), logs one constant line naming the exception class, and returns
+``None``.
 
 **Never a model input (AC6).** ``forecast/inputs.py`` does not import this module or the labels
 module; ``tests/unit/test_labels.py`` holds that statically and out of process.
@@ -39,10 +46,12 @@ URL, an id or a stored value; every wrap is ``from None``.
 from __future__ import annotations
 
 import logging
+import re
+import signal
 import sqlite3
 from collections import Counter
 from contextlib import nullcontext
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -57,6 +66,7 @@ from whiskeyjack_bot.labels import (
     Labeller,
     LabelError,
     append_document_labels,
+    read_document_labellings,
 )
 from whiskeyjack_bot.lifecycle import LifecycleError, transaction
 from whiskeyjack_bot.questions.model import CanonicalQuestion
@@ -68,6 +78,7 @@ from whiskeyjack_bot.research.publishers import (
     publisher_class,
 )
 from whiskeyjack_bot.research.quality import matches_source_domain, source_domains
+from whiskeyjack_bot.timeouts import _PhaseExpired, phase_timeout
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +93,63 @@ BACKFILL_BATCH: Final = 200
 
 class DocumentLabellingError(Exception):
     """Documents could not be labelled. Messages are constants and never echo a value."""
+
+
+# The labeller string a publisher registry writes (``PublisherRegistry.labeller_program_version``),
+# read back strictly: a version is a positive integer with no leading zero, and the sha256 is 64
+# lower-case hex characters, as the registry produces them.
+_REGISTRY_LABELLER: Final = re.compile(
+    r"publisher-class-registry/v([1-9][0-9]{0,17})/sha256:[0-9a-f]{64}"
+)
+
+
+def current_publisher_class(
+    conn: sqlite3.Connection, document_id: str, *, label_set_version: int = 1
+) -> tuple[str, str] | None:
+    """The document's current class and the registry labeller that gave it, or ``None``.
+
+    Current is the labelling from the **highest registry version**, then the latest
+    ``created_at_utc``, then the highest ``labelling_id`` (review round 1, B3). The clock is
+    only a tie-break within one registry: a correction that steps it back must not leave an
+    older registry's class current, and a stale checkout rerunning an older registry later
+    must not become current either.
+
+    Every ``publisher_class`` labelling must have been written from a registry: a program
+    labeller whose version is exactly ``publisher-class-registry/v<N>/sha256:<hex>``. The
+    labels writer accepts any labeller for the set, so anything else is refused as
+    :class:`DocumentLabellingError` rather than reported as a registry (round 1, B4). The
+    message does not echo the labeller. Raises :class:`DocumentLabellingError` for every
+    refusal, the verified reader's included.
+    """
+    try:
+        labellings = read_document_labellings(
+            conn, document_id, PUBLISHER_CLASS_SET, label_set_version=label_set_version
+        )
+    except LabelError:
+        raise DocumentLabellingError(
+            "the document's publisher_class labels could not be read"
+        ) from None
+    ranked: list[tuple[int, str, str, str, str]] = []
+    for labelling in labellings:
+        version = labelling.labeller.program_version
+        matched = None if version is None else _REGISTRY_LABELLER.fullmatch(version)
+        if matched is None or version is None:
+            raise DocumentLabellingError(
+                "a publisher_class labelling was not written from a publisher-class registry"
+            )
+        ranked.append(
+            (
+                int(matched.group(1)),
+                labelling.created_at_utc,
+                labelling.labelling_id,
+                labelling.as_dict()[PUBLISHER_CLASS_KEY],
+                version,
+            )
+        )
+    if not ranked:
+        return None
+    _, _, _, value, version = max(ranked)
+    return value, version
 
 
 def match_value(url: str, domains: tuple[str, ...]) -> str:
@@ -254,33 +322,106 @@ def _stored_items(
     return result
 
 
+# The labeller's own wall-clock bound (review round 1, B1). Labelling is local SQLite and one
+# small YAML file, so this is generous; what matters is that it is its own phase, run after the
+# question's phases and their checkpoints, never inside them.
+LABEL_TIMEOUT_SECONDS: Final = 30.0
+
+
 def label_new_documents(
     conn: sqlite3.Connection,
     document_ids: Sequence[str],
     question: CanonicalQuestion,
     *,
     registry_path: Path | str = DEFAULT_REGISTRY_PATH,
+    timeout_seconds: float = LABEL_TIMEOUT_SECONDS,
 ) -> LabellingCounts | None:
-    """The persist path: label a run's just-stored documents. **Never raises.**
+    """Label just-stored documents with the question in hand. **Never raises.**
 
-    Called after the run's documents committed, in a transaction of its own, so a failure
-    here can never take evidence with it. On any failure -- a registry that cannot be read,
-    a ledger refusal, a bug -- it logs one line naming the exception class, never a value,
-    and returns ``None``; ``label-documents`` writes what was missed. The breadth of the
-    ``except`` is the point: a sidecar must not be able to fail a poll.
+    See :func:`label_run_documents`, which the worker calls; this takes document ids.
     """
+    return _best_effort(
+        conn, lambda: _stored_items(conn, document_ids), question, registry_path, timeout_seconds
+    )
+
+
+def label_run_documents(
+    conn: sqlite3.Connection,
+    run_ids: Sequence[str],
+    question: CanonicalQuestion,
+    *,
+    registry_path: Path | str = DEFAULT_REGISTRY_PATH,
+    timeout_seconds: float = LABEL_TIMEOUT_SECONDS,
+) -> LabellingCounts | None:
+    """The worker's labeller: label the documents of ``run_ids``. **Never raises.**
+
+    ``tournament.run_once`` calls it once per question, after the question's phases have
+    finished and their checkpoints are written (review round 1, B1). Labelling used to run on
+    the persist path, inside the question's wall-clock phase: the phase's ``_PhaseExpired`` is a
+    ``BaseException``, so a deadline that fell during labelling escaped the catch below and failed
+    the question before its research checkpoint was written, and a retry could buy the evidence
+    again. Now nothing the labeller does can touch the question's outcome. It runs under its own
+    :func:`timeouts.phase_timeout`, and refuses to start while any other wall-clock phase is armed,
+    because arming its own would cancel that phase's timer.
+
+    On any failure -- a registry that cannot be read, a ledger refusal, its own deadline, a bug --
+    it logs one line naming the exception class, never a value, and returns ``None``;
+    ``label-documents`` writes what was missed. The breadth of the ``except`` is the point: a
+    sidecar must not be able to fail a poll.
+    """
+    return _best_effort(
+        conn,
+        lambda: _stored_items(conn, _run_document_ids(conn, run_ids)),
+        question,
+        registry_path,
+        timeout_seconds,
+    )
+
+
+def _best_effort(
+    conn: sqlite3.Connection,
+    read_items: Callable[[], list[tuple[str, str, int | None]]],
+    question: CanonicalQuestion,
+    registry_path: Path | str,
+    timeout_seconds: float,
+) -> LabellingCounts | None:
     try:
-        registry = load_registry(registry_path)
-        domains = source_domains(question)
-        stored = _stored_items(conn, document_ids)
-        items = [LabellingItem(document_id, url, domains) for document_id, url, _ in stored]
-        return label_documents(conn, items, registry)
-    except Exception as exc:  # noqa: BLE001 -- deliberate: see the docstring
+        if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+            raise DocumentLabellingError("another wall-clock phase is running")
+        with phase_timeout(timeout_seconds):
+            registry = load_registry(registry_path)
+            domains = source_domains(question)
+            items = [
+                LabellingItem(document_id, url, domains) for document_id, url, _ in read_items()
+            ]
+            return label_documents(conn, items, registry)
+    except (Exception, _PhaseExpired) as exc:  # noqa: BLE001 -- deliberate: see the docstring
         _LOGGER.warning(
             "document labels were not written for this run (%s); label-documents will write them",
             type(exc).__name__,
         )
         return None
+
+
+def _run_document_ids(conn: sqlite3.Connection, run_ids: Sequence[str]) -> list[str]:
+    """The ids of the documents ``run_ids`` stored. Values from the journal are untrusted."""
+    wanted = list(run_ids)
+    if any(type(run_id) is not str for run_id in wanted):
+        raise DocumentLabellingError("every retrieval run id must be a string")
+    if not wanted:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT document_id FROM research_documents WHERE retrieval_run_id IN "
+            f"({', '.join('?' for _ in wanted)}) ORDER BY document_id",
+            wanted,
+        ).fetchall()
+    except sqlite3.Error:
+        raise DocumentLabellingError("the run's documents could not be listed") from None
+    identifiers = [row[0] for row in rows]
+    if any(type(identifier) is not str for identifier in identifiers):
+        raise DocumentLabellingError("a stored document id is not text")
+    return identifiers
 
 
 def _question_domains(

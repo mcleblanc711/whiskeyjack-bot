@@ -124,6 +124,38 @@ def worker_lock(path: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def _label_poll_documents(
+    conn: sqlite3.Connection, *, question: CanonicalQuestion, fingerprint: str, now: datetime
+) -> None:
+    """Label the documents this poll's research and lens checkpoints name (M1-369). Never raises.
+
+    The runs are the ones the ``research_checkpoint`` and ``local_lens_checkpoint`` events at
+    this poll's ``now`` name, the same rule the lens uses to decide that this poll bought
+    research. A run that failed before its checkpoint is not named here; ``label-documents``
+    writes what this misses. Called outside every wall-clock phase: the labeller arms its own.
+    """
+    from whiskeyjack_bot.research.document_labels import label_run_documents
+
+    at = now.isoformat()
+    try:
+        run_ids: list[str] = []
+        for kind, key in (
+            ("research_checkpoint", "run_ids"),
+            ("local_lens_checkpoint", "lens_run_ids"),
+        ):
+            for event in events(conn, kind, fingerprint):
+                if event.get("at") == at and isinstance(event.get(key), list):
+                    run_ids.extend(value for value in event[key] if type(value) is str)
+    except Exception as exc:  # noqa: BLE001 -- a sidecar must not fail the poll
+        _LOGGER.warning(
+            "document labels were not written for this poll (%s); label-documents will write them",
+            type(exc).__name__,
+        )
+        return
+    if run_ids:
+        label_run_documents(conn, sorted(set(run_ids)), question)
+
+
 def _confirmed(conn: sqlite3.Connection, record_id: str) -> bool:
     return bool(events(conn, "forecast_confirmed", record_id))
 
@@ -1744,6 +1776,10 @@ def run_once(
                         lens=lens,
                         forecaster=clients[0],
                     )
+            if clients is not None:
+                # M1-369 (review round 1, B1): label what this poll's research and lens stored,
+                # after every phase of the question and its checkpoints. Never raises.
+                _label_poll_documents(conn, question=question, fingerprint=fingerprint, now=now)
             heartbeat["at"] = utcnow().isoformat()
             append(conn, "heartbeat", "worker", heartbeat)
         heartbeat["complete"] = True

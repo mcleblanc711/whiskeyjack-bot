@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -565,3 +566,194 @@ def test_the_command_refuses_a_bad_registry_without_touching_the_ledger(
         assert int(check.execute("SELECT COUNT(*) FROM document_labels").fetchone()[0]) == 0
     finally:
         check.close()
+
+
+# ── review round 1: which publisher_class labelling is current (B3), and its provenance (B4) ──
+
+
+class _FixedClock(datetime):
+    """``labels``' clock, held at one instant: an ordinary backward step of the wall clock."""
+
+    instant = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+        return cls.instant
+
+
+def _label_at(
+    monkeypatch: pytest.MonkeyPatch,
+    conn: sqlite3.Connection,
+    ids: list[str],
+    registry: PublisherRegistry,
+    instant: datetime,
+) -> None:
+    import whiskeyjack_bot.labels as labels_module
+
+    monkeypatch.setattr(_FixedClock, "instant", instant)
+    monkeypatch.setattr(labels_module, "datetime", _FixedClock)
+    items = [
+        document_labels.LabellingItem(document_id, "https://apnews.com/a", ())
+        for document_id in ids
+    ]
+    document_labels.label_documents(conn, items, registry)
+    monkeypatch.undo()
+
+
+def test_a_newer_registry_is_current_even_after_the_clock_stepped_back(
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registry: PublisherRegistry,
+) -> None:
+    """Round 1, B3. v1 labelled at 12:00:00, then v2 at 11:59:59 after a clock correction.
+    By timestamp v1 was still the latest, so the report kept the old class, and rerunning v2
+    wrote nothing. The registry version decides, not the clock."""
+    from whiskeyjack_bot.report import _publisher_class
+
+    ids = _store(conn, "run-clock", ORPHAN_QUESTION, ["https://apnews.com/a"])
+    v2 = load_registry(_registry_file(tmp_path, 2, {"apnews.com": "official"}, "registry-v2.yaml"))
+    _label_at(
+        monkeypatch, conn, ids, registry, datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+    )
+    _label_at(monkeypatch, conn, ids, v2, datetime(2026, 12, 1, 11, 59, 59, tzinfo=timezone.utc))
+    assert _publisher_class(conn, ids[0]) == ("official", v2.labeller_program_version)
+
+
+def test_an_older_registry_rerun_later_does_not_become_current(
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    registry: PublisherRegistry,
+) -> None:
+    """The other order: v2 first, then a stale checkout's v1 on a document v1 never labelled.
+    v1 is later by the clock and still not current."""
+    from whiskeyjack_bot.report import _publisher_class
+
+    ids = _store(conn, "run-stale", ORPHAN_QUESTION, ["https://apnews.com/a"])
+    v2 = load_registry(_registry_file(tmp_path, 2, {"apnews.com": "official"}, "registry-v2.yaml"))
+    _label_at(monkeypatch, conn, ids, v2, datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc))
+    _label_at(
+        monkeypatch, conn, ids, registry, datetime(2026, 12, 1, 12, 5, 0, tzinfo=timezone.utc)
+    )
+    assert _publisher_class(conn, ids[0]) == ("official", v2.labeller_program_version)
+
+
+@pytest.mark.parametrize(
+    "labeller",
+    [
+        "program:fixture-provenance-canary",
+        "program:publisher-class-registry/v1/sha256:" + "A" * 64,
+        "program:publisher-class-registry/v0/sha256:" + "a" * 64,
+        "program:publisher-class-registry/v1/sha256:" + "a" * 63,
+        "model",
+    ],
+    ids=["canary", "upper-hex", "v0", "short-sha", "model"],
+)
+def test_a_publisher_class_labelling_not_written_from_a_registry_is_refused_by_the_report(
+    conn: sqlite3.Connection, labeller: str
+) -> None:
+    """Round 1, B4. The public writer accepts any program or model labeller for the set, and
+    the report rendered whatever it found as the registry. Now a labelling whose labeller is
+    not a registry's is refused as ReportError, without echoing it."""
+    from whiskeyjack_bot.labels import Labeller, append_document_labels
+    from whiskeyjack_bot.report import ReportError, _publisher_class
+
+    ids = _store(conn, "run-canary", ORPHAN_QUESTION, ["https://apnews.com/a"])
+    who = (
+        Labeller.model("fixture-model", "b" * 64)
+        if labeller == "model"
+        else Labeller.program(labeller.removeprefix("program:"))
+    )
+    append_document_labels(
+        conn,
+        document_id=ids[0],
+        label_set="publisher_class",
+        label_set_version=1,
+        labels={"class": "wire"},
+        labeller=who,
+    )
+    with pytest.raises(ReportError) as raised:
+        _publisher_class(conn, ids[0])
+    assert "canary" not in str(raised.value) and "fixture-model" not in str(raised.value)
+    assert raised.value.__cause__ is None
+
+
+# ── review round 1, B1: the labeller's own deadline, outside the question's ───────────────
+
+
+def test_the_labeller_s_own_deadline_is_caught_and_writes_nothing(
+    conn: sqlite3.Connection,
+    registry_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The deadline's ``_PhaseExpired`` is a ``BaseException``; an ``except Exception`` alone let
+    it out. A slow registry read stands in for ordinary local I/O using up the bound."""
+    import time
+
+    ids = _store(conn, "run-slow", 201, ["https://apnews.com/a"])
+    real = document_labels.load_registry
+
+    def slow(path: Any) -> PublisherRegistry:
+        time.sleep(0.5)
+        return real(path)
+
+    monkeypatch.setattr(document_labels, "load_registry", slow)
+    with caplog.at_level(logging.WARNING, logger=document_labels.__name__):
+        result = document_labels.label_run_documents(
+            conn,
+            ["run-slow"],
+            _question(conn, "x"),
+            registry_path=registry_path,
+            timeout_seconds=0.05,
+        )
+    assert result is None
+    assert "TournamentError" in caplog.text or "_PhaseExpired" in caplog.text
+    assert _labels(conn, ids[0], "publisher_class") is None
+    assert not conn.in_transaction
+
+
+def test_the_labeller_will_not_arm_its_deadline_inside_another_phase(
+    conn: sqlite3.Connection, registry_path: Path
+) -> None:
+    """Arming its own timer would cancel the enclosing phase's. It refuses instead, and the
+    enclosing deadline is still armed afterwards."""
+    import signal
+
+    from whiskeyjack_bot.timeouts import phase_timeout
+
+    ids = _store(conn, "run-nested", 201, ["https://apnews.com/a"])
+    with phase_timeout(30):
+        result = document_labels.label_run_documents(
+            conn, ["run-nested"], _question(conn, "x"), registry_path=registry_path
+        )
+        remaining = signal.getitimer(signal.ITIMER_REAL)[0]
+    assert result is None
+    assert remaining > 25
+    assert _labels(conn, ids[0], "publisher_class") is None
+
+
+def test_label_run_documents_labels_exactly_the_named_runs(
+    conn: sqlite3.Connection, registry_path: Path
+) -> None:
+    named = _store(conn, "run-named", 201, ["https://apnews.com/a", "https://example.org/b"])
+    other = _store(conn, "run-other", 201, ["https://apnews.com/c"])
+    counts = document_labels.label_run_documents(
+        conn, ["run-named"], _question(conn, "x"), registry_path=registry_path
+    )
+    assert counts is not None and counts.publisher_written == 2
+    assert _labels(conn, named[0], "publisher_class") == {"class": "wire"}
+    assert _labels(conn, other[0], "publisher_class") is None
+
+
+@pytest.mark.parametrize("run_ids", [[7], [None], ["run-x", b"run-y"]])
+def test_label_run_documents_refuses_a_malformed_run_id_quietly(
+    conn: sqlite3.Connection, registry_path: Path, run_ids: list[Any]
+) -> None:
+    assert (
+        document_labels.label_run_documents(
+            conn, run_ids, _question(conn, "x"), registry_path=registry_path
+        )
+        is None
+    )

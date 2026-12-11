@@ -18874,8 +18874,9 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
   one class. `research/publishers.py` is its loader and `publisher_class(url, registry)`.
 - `research/quality.py:matches_source_domain` is the match rule, factored out of
   `missing_source_domains`.
-- `research/document_labels.py` writes both sets. It is called on the persist path
-  (`orchestrate._record`, `lens.run_lens`) and by the back-fill command `label-documents`.
+- `research/document_labels.py` writes both sets. The worker calls it once per question, after
+  the question's phases and checkpoints (`tournament._label_poll_documents`), and so does the
+  back-fill command `label-documents`. (Round 1 moved it out of retrieval: see *Review round 1*.)
 - `report.py` reads `publisher_class` labels for the M5-807 sources block.
   `REPORT_SCHEMA_VERSION` goes from 2 to 3.
 
@@ -18960,14 +18961,16 @@ versions. Instead:
 The brief asked for one of two behaviours: a second run writes nothing, or it adds a labelling
 that the reader resolves as the latest. This item does both, keyed on the labeller string:
 - The same registry (the same version and bytes) writes nothing on a rerun.
-- A new registry writes one new labelling per document, and the reader resolves it as the
-  latest by `created_at_utc`.
-- Rerunning an *older* registry after a newer one writes nothing.
+- A new registry writes one new labelling per document, and it is current because its
+  **registry version** is higher (`current_publisher_class`), whatever the clock says.
+- Rerunning an *older* registry after a newer one writes nothing where it already labelled, and
+  where it writes, its labelling is not current.
 
 The skip rule is "has any labelling by this labeller", not "is the latest by this labeller".
-Under the second rule, a stale checkout rerun would have become the latest by timestamp. The
-skip query reads `document_labels` directly. It is a decision about whether to write, not a
-fact anything reports. Facts are read only through `read_document_labels`.
+The skip query reads `document_labels` directly. It is a decision about whether to write, not a
+fact anything reports. Facts are read only through the verified reader. *(As first written, this
+section said the reader resolved the newest registry "by `created_at_utc`" and that an older
+rerun "writes nothing". Round 1 showed both were wrong: B3 below.)*
 
 ### Decision — two label sets, and the match keyed on the document
 
@@ -19003,11 +19006,11 @@ so is its `www.` convention.
 An IP literal has no registrable domain. `privatesuffix("127.0.0.1")` answers `"0.1"`, so
 `registrable_domain` checks with `ipaddress` first.
 
-### Decision — the persist path catches everything
+### Decision — the worker's labeller catches everything
 
-`label_new_documents` runs after the run's documents commit, in its own transaction. It catches
-`Exception`, logs one constant line naming the exception class (never a URL or domain), and
-returns `None`. A sidecar label is not worth a failed poll, and `label-documents` writes
+`label_run_documents` runs after the question's phases, in its own transaction and under its own
+deadline. It catches `Exception` and the deadline's `_PhaseExpired`, logs one constant line naming
+the exception class (never a URL or domain), and returns `None`. A sidecar label is not worth a failed poll, and `label-documents` writes
 whatever it missed. Tests cover four cases:
 - a missing registry;
 - a ledger refusal partway through a run (the whole run's labels roll back together);
@@ -19060,6 +19063,66 @@ version the file names.
 
 On the labelled live copy, the class rows partition all 5,071 supplied documents of the
 included records.
+
+### Review round 1 (CHANGES REQUESTED on `042cd7d`), and what changed
+
+Each of the four findings was reproduced against `042cd7d` before any fix.
+
+**B1 — a deadline during labelling failed the question.** Labelling ran on the persist path,
+inside the question's 480 s phase. `timeouts._PhaseExpired` is a `BaseException`, so the
+labeller's `except Exception` could not catch it. Reproduced: a 10 ms phase around
+`label_new_documents` with a slow registry read escaped as `TournamentError`. In the worker that
+fails the question before `research_checkpoint` is written, so a retry can buy the evidence
+again. Fix:
+- The hooks in `orchestrate._record` and `lens.run_lens` are reverted; both files equal master.
+- `tournament._label_poll_documents` runs once per question, after its phases, lens and shadow.
+  It names the runs from this poll's `research_checkpoint` and `local_lens_checkpoint`, the same
+  rule the lens uses.
+- `label_run_documents` arms its own deadline (`LABEL_TIMEOUT_SECONDS`, 30 s) and catches it.
+- It refuses to start while another wall-clock phase is armed, because arming its own would
+  cancel that phase's timer.
+
+**B2 — the loader accepted two malformed shapes.** Reproduced:
+- `publisher_class: credible` then `publisher_class: wire` in one entry loaded as `wire`. A
+  repeated top-level `registry_version` did too.
+- `xn--a.com` loaded as its own key.
+
+Fix:
+- The loader is a `SafeLoader` subclass that refuses a repeated mapping key anywhere, with the
+  key withheld from the message.
+- An entry's domain must be one IDNA 2008 accepts and spells the same (`idna.encode(d) == d`).
+  All 575 committed entries pass.
+
+**B3 — a backward clock step left the old registry current.** The verified reader picks the
+newest labelling by `created_at_utc`. Reproduced two ways:
+- v1 written at 12:00:00, then v2 at 11:59:59: the report kept v1.
+- v2 first, then a stale v1 run later on a document v1 had not labelled: v1 became current.
+
+Fix: `labels.read_document_labellings` returns every verified labelling.
+`document_labels.current_publisher_class` ranks them by registry version, then time, then id,
+and the report reads through it.
+
+**B4 — the report emitted provenance it never checked.** The public writer accepts any program
+or model labeller for `publisher_class`. Reproduced: a `fixture-provenance-canary` labeller
+appeared in the report as the registry. Fix: `current_publisher_class` requires every
+`publisher_class` labelling's labeller to match `publisher-class-registry/v<N>/sha256:<64 hex>`
+exactly. Anything else is `DocumentLabellingError`, which the report raises as `ReportError`
+without echoing the labeller.
+
+**Non-blocking note, taken:** the runbook now says `resolution_source_match_unavailable` also
+counts questions whose forecast records disagree on the named domains.
+
+**Mutation check of the fixes, 6 of 6 killed.** The mutants:
+- drop the per-question call in `run_once`;
+- drop the armed-phase guard;
+- rank by clock instead of registry version;
+- loosen the provenance pattern;
+- use the plain `SafeLoader`;
+- drop the IDNA check.
+
+Catching `_PhaseExpired` beside `Exception` is near-equivalent. `phase_timeout` already turns
+the expiry into `TournamentError` at its boundary. The explicit catch covers the instant between
+the block's end and the timer's cancellation.
 
 ### Deviation — `forecasting_platform` is not in the backlog row's list (owner, 2026-12-04)
 

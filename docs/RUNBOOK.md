@@ -773,8 +773,9 @@ uv run whiskeyjack-bot label-documents --config config.yaml
   to the registry, a run writes one new labelling per document, and the report reads the
   newest.
 - The output is JSON counts: written and skipped per label set, documents by class, and
-  `resolution_source_match_unavailable` — documents whose question has no forecast record, so
-  the ledger has no question text to match against. Those get a class and no match label.
+  `resolution_source_match_unavailable` — documents whose question has no forecast record, or
+  whose forecast records disagree on the named domains, so the ledger has no one question text
+  to match against. Those get a class and no match label.
 - `--dry-run` opens the ledger read-only and reports what a real run would write.
 
 ### 9. The local-source lens (opt-in, collect-only)

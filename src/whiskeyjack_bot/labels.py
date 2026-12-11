@@ -568,14 +568,14 @@ def append_question_labels(
 # ── the readers ──────────────────────────────────────────────────────────────
 
 
-def _read(
+def _read_all(
     conn: sqlite3.Connection,
     subject: LabelSubject,
     subject_id: object,
     label_set: object,
     label_set_version: object,
     registry: object,
-) -> StoredLabelling | None:
+) -> list[StoredLabelling]:
     if not isinstance(conn, sqlite3.Connection):
         raise LabelError("the ledger connection is not a sqlite3 connection")
     if not isinstance(registry, LabelRegistry):
@@ -612,12 +612,22 @@ def _read(
     # Every labelling is verified, not only the winner: a corrupt version or time on any row
     # could change which one wins.
     labellings = [_verified(subject, group, registry) for group in groups.values()]
-    if not labellings:
-        return None
-    return max(
+    return sorted(
         labellings,
         key=lambda item: (item.label_set_version, item.created_at_utc, item.labelling_id),
     )
+
+
+def _read(
+    conn: sqlite3.Connection,
+    subject: LabelSubject,
+    subject_id: object,
+    label_set: object,
+    label_set_version: object,
+    registry: object,
+) -> StoredLabelling | None:
+    labellings = _read_all(conn, subject, subject_id, label_set, label_set_version, registry)
+    return labellings[-1] if labellings else None
 
 
 def read_document_labels(
@@ -634,6 +644,24 @@ def read_document_labels(
     highest ``labelling_id``. With ``label_set_version`` it is the latest at that version.
     """
     return _read(conn, "document", document_id, label_set, label_set_version, registry)
+
+
+def read_document_labellings(
+    conn: sqlite3.Connection,
+    document_id: str,
+    label_set: str,
+    *,
+    label_set_version: int | None = None,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> list[StoredLabelling]:
+    """Every labelling of ``document_id`` under ``label_set``, each verified, oldest first.
+
+    The order is :func:`read_document_labels`'s, so its answer is this list's last element.
+    For a caller whose own rule decides which labelling is current (M1-369: a publisher
+    registry's version outranks the clock), every candidate is verified here, not only the
+    one the timestamp would pick.
+    """
+    return _read_all(conn, "document", document_id, label_set, label_set_version, registry)
 
 
 def read_question_labels(
