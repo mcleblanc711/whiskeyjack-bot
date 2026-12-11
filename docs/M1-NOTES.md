@@ -19029,3 +19029,99 @@ merge, with no behaviour change:
   constant and why (M1-325).
 - Each lock stage's test now asserts that stage's exact message, not any of the three. A mutant
   that swaps the open and take messages fails it.
+
+## M1-413 — GPT-5.6 Sol re-priced to 5/30
+
+**What shipped.** `PRICED_MODELS["openrouter/openai/gpt-5.6-sol"]` is now `PricedModel(
+"openai/gpt-5.6-sol", 5, 30)`; it was 2/10. The prices are still ints, so the body renders `5`
+and `30`. GPT-6 Astra and GPT-6.2 Astra are unchanged.
+
+**The listing, read 2026-12-11** (`/api/v1/models/openai/gpt-5.6-sol/endpoints`, prompt/completion
+USD per million tokens):
+- OpenAI, Azure, Amazon Bedrock: 5/30, the base endpoints.
+- OpenAI `fast`: 10/60.
+- OpenAI `flex`: 2.5/15.
+
+### Decision — re-price, not remove (AC1)
+
+Sol cannot be removed:
+- 20 stored forecast records name it (2026-09-07 to 09-10, tournament 33122);
+- `config/tournament-cup.yaml` and `config/tournament-cup-rehearsal.yaml` name it.
+
+A name in a record or config that `PRICED_MODELS` refuses would make those configs fail before
+any purchase. That is safe, but it is a larger change than this row asks for.
+
+### Decision — 5/30, the base endpoints' price
+
+This is the rule M1-408 and M1-412 used: `max_price` is the base endpoints' price. It excludes
+the `fast` tier (10/60) rather than paying double.
+
+### Change to Sol's request digest (AC1)
+
+The digest of `build_request(PINNED_MESSAGES, Sol)` moves from `bb587caf…5a748523` to
+`ab48521d…5b4ad300`. That is the `max_price` field alone. `test_experiment_seams.py` pins the new
+value, and the Astra and 6.2 Astra pins did not move (AC2).
+
+The digest keys three things, and each was checked:
+- **Journal cache scopes** (`model_started`/`model_completed`). A Sol call journaled under the
+  old digest is not found by the new one. No Sol call is in flight: the live forecaster is
+  GPT-6.2 Astra, and the cup is withdrawn.
+- **The fidelity gate's rebuild** (M5-806). The 20 stored Sol records no longer rebuild, so they
+  would fail as `call_not_reproduced`. That costs nothing, because the leakage guard (D62)
+  already refuses them for every arm. Their questions opened before 2026-09-11, the earliest
+  registered in-service instant (GPT-6 Astra). Sol has no in-service instant of its own, so a
+  Sol arm is refused for every question.
+- **Sol's reservation.** It rises to match what a Sol call can bill. For `test_reasoning_effort`'s
+  prompt it goes from 68,698 to 201,745 µUSD at `high`: (4,349 × 5) + (6,000 × 30).
+
+### Deviation — none
+
+### Rejected — 2.5/15, the `flex` tier
+
+It would route Sol only to OpenAI's flex processing, which is slower and can refuse for capacity.
+With `allow_fallbacks: false`, a refusal is a failed call.
+
+### Rejected — versioned prices, so stored Sol calls still rebuild
+
+It would add a second key space to `PRICED_MODELS` to keep 20 records rebuildable that the
+leakage guard refuses anyway.
+
+### Deferred (do not read the absence as an omission)
+
+- **Excluding the `flex` tier explicitly.** See *Standing risk*. That needs a provider-ignore
+  field in the request body, and it would move every model's digest, not only Sol's.
+
+### Standing risk — not verifiable offline
+
+- **The flex tier is under the ceiling.** OpenRouter prefers cheaper endpoints by default, so a
+  Sol call may route to `flex` (2.5/15). That is cheaper but slower, and it may be refused for
+  capacity. Sol is not live and the cup is withdrawn, so no call is expected. If Sol is ever
+  revived, measure this first in a smoke run.
+- **The listing can move again.** These prices are a reading on 2026-12-11.
+
+### Tests
+
+- `test_experiment_seams.py`: Sol's digest pin, and its integer rendering `{"completion": 30,
+  "prompt": 5}`.
+- `test_reasoning_effort.py`: Sol's reservation literals, 201,755 µUSD at medium and 201,745 at
+  high. Each was checked by hand from the formula.
+- `test_priced_properties.py`:
+  - Launch's estimator formula at 5/30, still bit-identical by construction.
+  - The Launch literal with `max_price` moved.
+  - "Astra reserves at least 5/3 of Sol", which replaces "at least 5x". The bound follows from
+    10/50 against 5/30, and it is written as a bound, not a ratio.
+- `test_tournament.py`, the two end-to-end tests through `PricedClient`. The first draft missed
+  them; the full gate caught them before the review.
+  - The Sol body's `max_price` is now `{"prompt": 5, "completion": 30}`. The default test case
+    config runs on Sol.
+  - "Astra reserves at least five times Sol" is renamed "at least five thirds", and asserts
+    `3 * astra >= 5 * sol - 15`. Measured: Astra 356,160 µUSD, Sol 208,075. The slack is the
+    rounding of each side up to a whole microdollar. Astra's body is one byte longer
+    (`"prompt":10` against `"prompt":5`; 1,520 bytes against 1,519). That byte adds 10 µUSD to
+    Astra's side only, so it cannot make the bound fail. *(Corrected after round 1, which
+    caught the first version's "the same length".)*
+
+### Review
+
+Round 1 **APPROVE** on `d0cb89e`, no blockers. Its one non-blocking note, the byte-length
+claim, was corrected in the test comment and above before the merge.

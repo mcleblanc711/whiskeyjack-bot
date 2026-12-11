@@ -83,11 +83,17 @@ class PricedModel:
 # `model_completed` cache scope already in a live ledger -- is unchanged by this refactor.
 # GPT-6.2 Astra (M1-412): read from the same listing on 2026-12-05 at 8/40 on its base endpoints
 # (OpenAI, Azure, Vertex, Bedrock); max_price 8/40 excludes OpenAI's fast (16/80) and ultrafast
-# (24/120) tiers. Sol and Astra stay registered at their 2026-09-10 prices so their request bytes
-# do not move: stored records and replay arms name them. (Sol's listing has since risen to 5/30,
-# so a Sol call now finds no route under its max_price; M1-413.)
+# (24/120) tiers. Astra stays registered at its 2026-09-10 prices so its request bytes do not move:
+# stored records and replay arms name it.
+# GPT-5.6 Sol (M1-413): re-priced to 5/30, its base endpoints (OpenAI, Azure, Bedrock) on the
+# listing read on 2026-12-11. At 2/10 it was below every endpoint, so a Sol call found no route
+# and its reservation understated the bill. max_price 5/30 excludes OpenAI's fast tier (10/60)
+# but admits OpenAI's flex tier (2.5/15). This moves Sol's request digest on purpose. The 20
+# stored Sol records (2026-09-07 to 09-10) no longer rebuild in the fidelity gate, which the
+# leakage guard makes moot: their questions opened before every registered arm model was in
+# service, and Sol itself has no in-service instant.
 PRICED_MODELS: Final[dict[str, PricedModel]] = {
-    "openrouter/openai/gpt-5.6-sol": PricedModel("openai/gpt-5.6-sol", 2, 10),
+    "openrouter/openai/gpt-5.6-sol": PricedModel("openai/gpt-5.6-sol", 5, 30),
     "openrouter/openai/gpt-6-astra": PricedModel("openai/gpt-6-astra", 10, 50),
     "openrouter/openai/gpt-6.2-astra": PricedModel("openai/gpt-6.2-astra", 8, 40),
 }
@@ -147,11 +153,11 @@ def reservation_estimate_usd(request: dict[str, Any], model: PricedModel) -> flo
 
     UTF-8 bytes of the whole request plus 4096 of framing conservatively bound the input
     token count (a token is never less than a byte of text), and the output is bounded by
-    ``MAX_OUTPUT_TOKENS``. For Sol this is **bit-identical** to Launch's hard-coded
-    ``(bytes + 4096) * 2 / 1_000_000 + 0.06``: the two terms keep that expression's order of
-    operations, and ``6000 * 10 / 1_000_000`` rounds to the same double as the literal
-    ``0.06``. Summing over one division drifts in the last place: measured, 61,894 of the
-    first 300,000 request sizes.
+    ``MAX_OUTPUT_TOKENS``. The two terms keep Launch's hard-coded Sol expression's order of
+    operations, ``(bytes + 4096) * 2 / 1_000_000 + 0.06``, which M1-408 reproduced bit for bit
+    (``6000 * 10 / 1_000_000`` rounds to the same double as ``0.06``). Summing over one
+    division drifts in the last place: measured, 61,894 of the first 300,000 request sizes.
+    M1-413 re-priced Sol to 5/30, so its estimate is now this expression at those prices.
     """
     input_bound = len(canonical(request).encode()) + 4096
     return (

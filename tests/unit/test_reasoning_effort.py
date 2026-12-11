@@ -156,7 +156,7 @@ def test_the_estimate_moves_only_by_the_effort_strings_bytes(model: str) -> None
         for effort, request in (("medium", medium), ("high", high))
     }
     expected = {
-        "openrouter/openai/gpt-5.6-sol": {"medium": 68_702, "high": 68_698},
+        "openrouter/openai/gpt-5.6-sol": {"medium": 201_755, "high": 201_745},  # M1-413
         "openrouter/openai/gpt-6-astra": {"medium": 343_520, "high": 343_500},
         "openrouter/openai/gpt-6.2-astra": {"medium": 274_824, "high": 274_808},
     }[model]
