@@ -18863,6 +18863,81 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
 - the re-enabled activation (owner decision 2026-12-05: **$40**);
 - the first poll's `model_name`.
 
+## M1-375 — `append_forecast_version` refuses an id the ledger cannot store, before any SQL
+
+**What shipped.** `forecast/store.py:_require_storable_ids`, called by `append_forecast_version`
+right after the draft check and before the output check or any SQL. A `question_id` or `post_id`
+that is not exactly an `int`, or is outside `1`–`2**63 - 1`, is refused as `ForecastRecordError`
+with a message that names the field and never the value.
+
+**Reproduced before the fix (2026-12-11),** with drafts whose three copies of the question id
+agree, which is what a Metaculus payload carrying such an id produces:
+- `question_id = 2**63` raised a raw `OverflowError` from `sqlite3` at bind time.
+- `post_id = 2**63` raised the same.
+- `question_id = -1` and `0` were **stored**. With a research run carrying the same question
+  id, the writer accepted both (re-run 2026-12-11 with the guard call removed: 2 passed).
+  The schema has no foreign key on `question_id`, only on `retrieval_run_id`. This item's first
+  reproduction reported them refused inside the transaction. That was the fixture: its research
+  run carried a different question id. Corrected after round 1, which caught it.
+- A bool cannot pass the draft model (pydantic's lax `int` turns `True` into `1`), so it
+  reaches the writer only through `model_copy`. There it was refused after the INSERT, by the
+  read-back schema check.
+
+### Decision — `post_id` is guarded too
+
+The row names `question_id`. `post_id` is a second `INTEGER` column bound from the same
+untrusted payload, and it raised the same raw `OverflowError` on the same input. A fix for one
+column that leaves its twin open is the "fixed one, missed the sibling" finding this project
+has paid for before. It costs two lines and two test cases.
+
+### Decision — the type test and the range test are separate checks
+
+`True` is in range: it is 1. Only `type(value) is int` refuses it. A combined condition would
+let a mutant that drops the type half survive any test that does not use a bool, which is the
+two-part-guard lesson. Each half has its own killing case.
+
+### Decision — the lower bound is 1, not SQLite's minimum
+
+The AC says "below 1". Metaculus ids are positive. Before this item, `-1` and `0` were stored
+whenever a research run with the same question id existed. Nothing in the schema refuses them,
+so this guard is the only thing that requires a positive id. It does so before SQL, without
+opening a transaction.
+
+### Deviation — none
+
+### Rejected — a bound on the draft model
+
+A `Field(ge=1, le=2**63 - 1)` on `ForecastRecordDraft.question_id` would also refuse the value,
+but the draft model is part of `record_json`'s schema, and the read-back path validates stored
+rows with it. The AC asks for the store's error type before SQL, and the store is the boundary
+that binds to SQLite. A model bound is a wider change with replay consequences, for no gain here.
+
+### Rejected — a catch of `OverflowError` around the INSERT
+
+That is the catch-all the AC forbids in spirit: it fires after the transaction opens, and it
+would also hide a future overflow in a column nobody has checked.
+
+### Deferred (do not read the absence as an omission)
+
+- Other writers that bind a payload id: M1-614 already range-checks `forecast_arms`; any other
+  writer found with the same gap is its own row.
+
+### Standing risk — not verifiable offline
+
+None. The input is synthetic and the failure is deterministic.
+
+### Tests and mutation
+
+`tests/unit/test_forecast_store.py`:
+- `test_an_id_the_ledger_cannot_store_is_refused_before_any_sql`: seven cases (`2**63`, `-1`,
+  `0` and a bool for `question_id`; `2**63`, `0` and a bool for `post_id`). Each asserts the
+  error type, a field-naming message with no value in it, no chained cause, no row written, and
+  **no SQL statement at all** (`set_trace_callback`).
+- `test_the_smallest_and_largest_storable_ids_are_stored`: `1` and `2**63 - 1` for both ids.
+
+Mutation, with `PYTHONDONTWRITEBYTECODE=1` and `__pycache__` cleared: **10 mutants, 10 killed.**
+They dropped the call, each of the four checks, and each of the four bounds by one.
+
 ## M1-377 — `worker_lock` turns every ordinary lock-file failure into `StorageFailure`
 
 **What shipped.** `tournament.py:worker_lock` now refuses every `OSError` other than contention
