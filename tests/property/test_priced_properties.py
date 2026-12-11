@@ -37,8 +37,12 @@ MESSAGES = st.lists(
 
 
 def _launch_sol_estimate(request: dict[str, Any]) -> float:
-    """Launch's formula, verbatim from the pre-M1-408 `forecast/sol.py`."""
-    return (len(canonical(request).encode()) + 4096) * 2 / 1_000_000 + 0.06
+    """Launch's formula from the pre-M1-408 `forecast/sol.py`, at M1-413's prices (5/30).
+
+    Launch wrote `(bytes + 4096) * 2 / 1_000_000 + 0.06`. Only the two prices move; the
+    expression's order of operations does not, which is what keeps the equality exact.
+    """
+    return (len(canonical(request).encode()) + 4096) * 5 / 1_000_000 + 6000 * 30 / 1_000_000
 
 
 @given(messages=MESSAGES)
@@ -50,8 +54,9 @@ def test_every_registered_estimate_is_a_valid_reservation(messages: list[Any]) -
 
 
 @given(messages=MESSAGES)
-def test_the_sol_estimate_is_bit_identical_to_launch(messages: list[Any]) -> None:
-    """Equality of floats, deliberately: the refactor must move no live number at all."""
+def test_the_sol_estimate_is_bit_identical_to_launchs_formula(messages: list[Any]) -> None:
+    """Equality of floats, deliberately: the estimator is Launch's expression, and M1-413
+    changed only the prices it is evaluated at."""
     request = build_request(messages, SOL)
     assert reservation_estimate_usd(request, SOL) == _launch_sol_estimate(request)
 
@@ -65,12 +70,16 @@ def test_the_estimate_never_decreases_as_the_request_grows(messages: list[Any], 
 
 
 @given(messages=MESSAGES)
-def test_astra_reserves_at_least_five_times_sol_for_the_same_messages(
+def test_astra_reserves_at_least_five_thirds_of_sol_for_the_same_messages(
     messages: list[Any],
 ) -> None:
+    """M1-413 re-priced Sol to 5/30. Astra's 10/50 is 2x Sol's prompt price and 5/3 of its
+    completion price, so Astra's estimate is at least 5/3 of Sol's. It is a bound, not a
+    ratio: the two bodies differ by the ID's and the prices' bytes. Before M1-413 Sol was
+    2/10, and this held at 5x."""
     sol = reservation_estimate_usd(build_request(messages, SOL), SOL)
     astra = reservation_estimate_usd(build_request(messages, ASTRA), ASTRA)
-    assert astra >= 5 * sol * (1 - 1e-12)
+    assert astra >= 5 / 3 * sol * (1 - 1e-12)
 
 
 @given(messages=MESSAGES)
@@ -105,20 +114,23 @@ def test_the_request_carries_the_registered_id_and_prices(messages: list[Any]) -
 
 
 @given(messages=MESSAGES)
-def test_a_sol_request_is_launchs_literal_with_only_the_effort_raised(messages: list[Any]) -> None:
+def test_a_sol_request_is_launchs_literal_with_only_the_effort_and_prices_moved(
+    messages: list[Any],
+) -> None:
     """The request's digest keys every `model_started`/`model_completed` cache scope in a
     live ledger. M1-408 kept Launch's bytes so a call made before it was still found after it
     -- neither re-bought nor orphaned mid-outcome. M1-367 (D59) moves the digest **on
     purpose**, for one field: `reasoning.effort` goes from Launch's "medium" to "high" and
     nothing else changes. A call journaled at medium is therefore not found by the new
-    digest, which is why M1-367 deploys only in a window with no open question."""
+    digest, which is why M1-367 deploys only in a window with no open question. M1-413 moves
+    it again, for `max_price` alone: 2/10 to 5/30, Sol's listed base price on 2026-12-11."""
     launch = {
         "model": "openai/gpt-5.6-sol",
         "messages": messages,
         "reasoning": {"effort": "high", "exclude": True},
         "max_tokens": 6000,
         "provider": {
-            "max_price": {"prompt": 2, "completion": 10},
+            "max_price": {"prompt": 5, "completion": 30},
             "require_parameters": True,
             "allow_fallbacks": False,
         },

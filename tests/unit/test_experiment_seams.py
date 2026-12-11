@@ -78,8 +78,9 @@ PINNED_MESSAGES = [
 # keyed on this digest, so a default body that moved by one byte would make every completed
 # live call look new.
 PINNED_DIGESTS = {
+    # M1-413 moved Sol's digest on purpose (2/10 -> 5/30); it was bb587caf...5a748523.
     "openrouter/openai/gpt-5.6-sol": (
-        "bb587caf005e380c62af06d3424ef256ecd7fd45e8556abc19014047a5748523"
+        "ab48521d99aedb2285722697acd4e337633aec802bab3d4865e953585b4ad300"
     ),
     "openrouter/openai/gpt-6-astra": (
         "b2103213bf739c9a7015c6f227406a69055369b89c8b1a65d7db0e647bd2716e"
@@ -103,10 +104,11 @@ def test_the_default_request_body_is_byte_identical_to_before_the_seam(model: st
 
 
 def test_sols_registered_prices_render_as_integers() -> None:
-    """M1-408 wrote them as ints so Sol's digest never moved; a float would render 2.0."""
+    """M1-408 wrote them as ints so Sol's digest never moved; a float would render 2.0.
+    M1-413 re-priced Sol to 5/30, still as ints."""
     body = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-5.6-sol"])
     rendered = json.dumps(body["provider"]["max_price"], sort_keys=True)
-    assert rendered == '{"completion": 10, "prompt": 2}'
+    assert rendered == '{"completion": 30, "prompt": 5}'
 
 
 def test_gpt_6_2_astra_pins_its_id_and_integer_prices() -> None:
