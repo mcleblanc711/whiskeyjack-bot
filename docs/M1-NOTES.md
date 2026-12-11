@@ -19170,6 +19170,19 @@ positive integer, and round 1's provenance pattern capped it at 18 digits.
 The last one survived the first run. It now fails
 `test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints`.
 
+### Review round 3 — APPROVE on `8f0523c`
+
+All seven findings from rounds 1 and 2 are closed; the reviewer reproduced each against the
+earlier revision and confirmed each fix at `8f0523c`.
+
+**Non-blocking, accepted as is: a retry that reuses its cutoff revisits the earlier attempt's
+runs.** `run_once` reuses a `question_started` cutoff younger than 30 minutes, so a retry's
+`now` can equal an earlier attempt's. `label_checkpointed_runs` then names that attempt's runs
+too. The cost is one skip query per already-labelled document: the skip rule means the same
+labeller writes nothing twice. A labelling the earlier attempt missed gets written, which is the
+back-fill's job anyway. Telling attempts apart would need a per-attempt id in both checkpoint
+payloads, a change to two journal event shapes for no change in what is stored. No backlog row.
+
 ### Deviation — `forecasting_platform` is not in the backlog row's list (owner, 2026-12-04)
 
 metaculus.com (159 stored documents, 28 supplied), polymarket.com and kalshi.com fit none of
