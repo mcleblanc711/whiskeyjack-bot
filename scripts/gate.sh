@@ -3,6 +3,9 @@
 #
 #   scripts/gate.sh
 #
+# It takes ~20 minutes (pytest 1,174 s on 2026-12-11). Run it in the background with no
+# `timeout`: `timeout 900` around it has killed a green run at exit 124.
+#
 # This is the inner-loop counterpart to scripts/review-request.py's gate block, and it is
 # deliberately the same four commands with the same hypothesis profile pinned: a green
 # gate.sh must mean the same thing as a green gate section in a review request, or it is

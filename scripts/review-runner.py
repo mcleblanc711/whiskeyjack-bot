@@ -43,8 +43,10 @@ def validate(answer, events, diagnostics, head, request):
     lines = answer.strip().splitlines()
     # Trailing whitespace is not part of either claim. A reviewer that ends the line with a
     # space (markdown authors do) said the same thing, and refusing it cost a whole attempt
-    # (M5-805 r1). The commit and the verdict word themselves stay exact.
-    if not lines or lines[0].rstrip() != f"Reviewed commit: {head}":
+    # (M5-805 r1). The commit and the verdict word themselves stay exact, and the strip is
+    # the same three characters as the verdict pattern: a bare rstrip() would also accept
+    # Unicode whitespace such as U+00A0 (review round 1, finding 1).
+    if not lines or lines[0].rstrip(" \t\r") != f"Reviewed commit: {head}":
         raise ValueError("missing or mismatched reviewed commit")
     if not re.search(r"^Verdict: (APPROVE|CHANGES REQUESTED)[ \t\r]*$", answer, re.M):
         raise ValueError("missing explicit verdict")
