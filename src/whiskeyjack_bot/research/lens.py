@@ -65,6 +65,7 @@ from whiskeyjack_bot.research.model import (
     validate_run,
 )
 from whiskeyjack_bot.research.orchestrate import derive_queries
+from whiskeyjack_bot.research.document_labels import label_new_documents
 from whiskeyjack_bot.research.persist import persist_paid_run
 from whiskeyjack_bot.research.store import open_run, with_retrieval_counts
 
@@ -474,7 +475,7 @@ def run_lens(
             failed, attempted = web.provider_failed, web.calls_attempted
             cost = run.cost_usd
         rows = locale_rows(call, entry, documents, raw)
-        persist_paid_run(
+        persisted = persist_paid_run(
             conn,
             config,
             with_retrieval_counts(run, documents_dropped=dropped, duplicates_collapsed=collapsed),
@@ -484,6 +485,8 @@ def run_lens(
             run_opened=True,
             locales=rows,
         )
+        # M1-369: lens documents are stored documents too. Never raises (a sidecar).
+        label_new_documents(conn, persisted.document_ids, question)
         results.append(
             LensRun(
                 locale_code=call.locale_code,

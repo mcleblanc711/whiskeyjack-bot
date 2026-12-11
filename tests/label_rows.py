@@ -19,13 +19,17 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from arm_rows import seed_paired
 
+from whiskeyjack_bot.forecast.record import record_sha256
+from whiskeyjack_bot.forecast.store import read_forecast_record
 from whiskeyjack_bot.labels import Labeller, build_registry, label_set_version
 from whiskeyjack_bot.ledger import connect, initialize_ledger
 from whiskeyjack_bot.research.model import validate_document, validate_run
-from whiskeyjack_bot.research.store import persist_retrieval
+from whiskeyjack_bot.research.packet import packet_sha256
+from whiskeyjack_bot.research.store import load_packet, persist_retrieval
 
 PUBLISHER_V1 = label_set_version(
     "fixture_publisher",
@@ -122,3 +126,38 @@ def open_label_ledger(
     seed_paired(conn)
     seed_paired(conn, "rec-record-only", question_id=RECORD_ONLY_QUESTION)
     return conn, document_ids
+
+
+def existing_state(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Everything a label write must not move: objects, rows, packet and record hashes.
+
+    M1-615's AC3 helper, shared since M1-369 (its AC6 asks the same of the back-fill).
+    """
+    objects = sorted(
+        tuple(row)
+        for row in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT IN ('document_labels', 'question_labels') "
+            "AND tbl_name NOT IN ('document_labels', 'question_labels')"
+        )
+    )
+    tables = [row[1] for row in objects if row[0] == "table" and not row[1].startswith("sqlite_")]
+    rows = {
+        table: conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+        for table in tables
+        if table != "schema_migrations"
+    }
+    runs = conn.execute(
+        "SELECT question_id, retrieval_run_id FROM research_runs ORDER BY retrieval_run_id"
+    ).fetchall()
+    packets = {
+        run_id: packet_sha256(
+            load_packet(conn, question_id=question_id, retrieval_run_ids=[run_id])
+        )
+        for question_id, run_id in runs
+    }
+    records = {}
+    for (record_id,) in conn.execute("SELECT record_id FROM forecast_records ORDER BY 1"):
+        record = read_forecast_record(conn, record_id)
+        records[record_id] = (record_sha256(record), record.research_packet_sha256)
+    return {"objects": objects, "rows": rows, "packets": packets, "records": records}

@@ -74,6 +74,7 @@ from whiskeyjack_bot.research.exa import (
     decide_fallback,
     retrieve_web,
 )
+from whiskeyjack_bot.research.document_labels import label_new_documents
 from whiskeyjack_bot.research.model import ResearchSchemaError, validate_run
 from whiskeyjack_bot.research.persist import ArtifactOutcome, persist_paid_run
 from whiskeyjack_bot.research.preflight import require_run_metadata
@@ -371,6 +372,7 @@ def _record(
     provider_failed: bool,
     fallback_reasons: tuple[FallbackReason, ...],
     written_at: datetime,
+    question: CanonicalQuestion,
 ) -> ProviderRun:
     """Complete the opened run and file its artifact. Never raises for an artifact loss.
 
@@ -406,6 +408,9 @@ def _record(
         len(persistence.document_ids),
         persistence.artifact_outcome,
     )
+    # M1-369: label the documents just committed, in a transaction of their own. This never
+    # raises -- a label is a sidecar, and `label-documents` writes whatever this misses.
+    label_new_documents(conn, persistence.document_ids, question)
     return ProviderRun(
         retrieval_run_id=counted.retrieval_run_id,
         provider=counted.provider,
@@ -440,6 +445,7 @@ def _fallback_pass(
     now_utc: datetime,
     injected: Any | None,
     billed: list[_BilledCall],
+    question: CanonicalQuestion,
     include_domains: tuple[str, ...] = (),
 ) -> ProviderRun | None:
     """Run the Exa fallback, or report why it could not run. Never raises for that.
@@ -504,6 +510,7 @@ def _fallback_pass(
         provider_failed=retrieval.provider_failed,
         fallback_reasons=retrieval.fallback_reasons,
         written_at=now_utc,
+        question=question,
     )
 
 
@@ -626,6 +633,7 @@ def retrieve_for_question(
                 provider_failed=primary.provider_failed,
                 fallback_reasons=(),
                 written_at=now_utc,
+                question=question,
             )
         )
 
@@ -674,6 +682,7 @@ def retrieve_for_question(
             fallback = _fallback_pass(
                 conn,
                 config,
+                question=question,
                 question_id=question_id,
                 queries=(
                     queries[0],
