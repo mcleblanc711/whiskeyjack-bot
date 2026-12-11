@@ -745,7 +745,7 @@ def test_sol_price_parameters_response_recovery_and_unknown_cost(
         calls.append(body)
         assert body["reasoning"]["effort"] == "high"  # M1-367, D59
         assert body["max_tokens"] == 6000 and "temperature" not in body
-        assert body["provider"]["max_price"] == {"prompt": 2, "completion": 10}
+        assert body["provider"]["max_price"] == {"prompt": 5, "completion": 30}  # M1-413
         return httpx.Response(200, json={"choices": [{"message": {"content": "saved output"}}]})
 
     original = httpx.AsyncClient
@@ -835,15 +835,16 @@ def test_every_priced_model_pins_its_id_and_price_and_reserves_from_them(
     assert held == math.ceil(reservation_estimate_usd(body, priced) * 1_000_000)
 
 
-def test_astra_reserves_at_least_five_times_what_sol_does_for_the_same_prompt(
+def test_astra_reserves_at_least_five_thirds_of_what_sol_does_for_the_same_prompt(
     case: Any, monkeypatch: Any
 ) -> None:
-    """Astra's prices are 5x Sol's on both sides, and so must its reservation be.
+    """Astra's prices are at least 5/3 of Sol's on both sides (M1-413: Sol is 5/30, Astra
+    10/50), and so must its reservation be.
 
-    This is the regression the item exists to prevent: a registry entry whose `max_price`
-    was raised to Astra's while the reservation still came from Sol's hard-coded prices
-    would hold a fifth of what the call can bill, and the budget ceiling -- which is what
-    stops the worker -- would be five times too permissive.
+    This is the regression M1-408 exists to prevent: a registry entry whose `max_price` was
+    raised to Astra's while the reservation still came from Sol's hard-coded prices would hold
+    too little of what the call can bill, and the budget ceiling -- which is what stops the
+    worker -- would be too permissive by the same factor.
     """
     conn, config, *_ = case
     sent = _fake_openrouter(monkeypatch, config)
@@ -855,11 +856,11 @@ def test_astra_reserves_at_least_five_times_what_sol_does_for_the_same_prompt(
     )
     assert [body["model"] for body in sent] == ["openai/gpt-5.6-sol", "openai/gpt-6-astra"]
     assert sol > 60_000
-    # At least, not exactly: each side is ceil()ed to a whole microdollar (the -5), and
-    # Astra's request is itself a byte longer -- `"prompt":10` against `"prompt":2` -- which
-    # its own input price charges for. The exact figure per model is pinned by
-    # test_every_priced_model_pins_its_id_and_price_and_reserves_from_them.
-    assert astra >= 5 * sol - 5
+    # At least, not exactly: each side is ceil()ed to a whole microdollar, so 3 * astra may
+    # fall short of 5 * sol by up to 3 microdollars per side. Astra's body is a byte longer
+    # (`"prompt":10` against `"prompt":5`), which only adds to its side. The exact figure per
+    # model is pinned by test_every_priced_model_pins_its_id_and_price_and_reserves_from_them.
+    assert 3 * astra >= 5 * sol - 15
 
 
 def test_gpt_6_2_astra_holds_four_fifths_of_astra_plus_its_extra_byte(
@@ -3639,6 +3640,84 @@ def test_another_command_keeps_argparse_s_own_message(capsys: Any) -> None:
     with pytest.raises(SystemExit):
         cli.main(["tournament", "status", "--zq7-unknown"])
     assert "unrecognized arguments: --zq7-unknown" in capsys.readouterr().err
+
+
+# --- M1-369 review round 1, B1: the poll labels its documents after the question's phases ----
+
+
+def _label_rows(conn: sqlite3.Connection, label_set: str) -> int:
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM document_labels WHERE label_set = ?", (label_set,)
+        ).fetchone()[0]
+    )
+
+
+def _poll_documents(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM research_documents").fetchone()[0])
+
+
+def test_a_poll_labels_the_documents_its_research_stored(case: Any) -> None:
+    result = poll(case)
+    conn = case[0]
+    assert result["heartbeat"]["failures"] == 0
+    stored = _poll_documents(conn)
+    assert stored > 0
+    labelled = conn.execute(
+        "SELECT COUNT(DISTINCT document_id) FROM document_labels WHERE label_set = ?",
+        ("publisher_class",),
+    ).fetchone()[0]
+    assert labelled == stored
+
+
+@pytest.mark.parametrize("failure", ["raises", "deadline"])
+def test_a_labelling_failure_or_deadline_never_fails_the_poll(
+    case: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Round 1, B1. Labelling ran inside the question's phase, and a deadline that fell during
+    it failed the question before its research checkpoint. Now it runs after, under its own
+    deadline, and neither a failure nor that deadline reaches the question."""
+    import functools
+    import time
+
+    import whiskeyjack_bot.research.document_labels as document_labels
+
+    real_load = document_labels.load_registry
+    if failure == "raises":
+
+        def broken(path: Any) -> Any:
+            raise RuntimeError("zq7-registry-detail")
+
+        monkeypatch.setattr(document_labels, "load_registry", broken)
+    else:
+
+        def slow(path: Any) -> Any:
+            time.sleep(0.5)
+            return real_load(path)
+
+        monkeypatch.setattr(document_labels, "load_registry", slow)
+        monkeypatch.setattr(
+            document_labels,
+            "label_run_documents",
+            functools.partial(document_labels.label_run_documents, timeout_seconds=0.05),
+        )
+    result = poll(case)
+    conn = case[0]
+    assert result["heartbeat"]["failures"] == 0
+    assert _poll_documents(conn) > 0
+    assert _label_rows(conn, "publisher_class") == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM tournament_events WHERE kind = 'research_checkpoint'"
+        ).fetchone()[0]
+        >= 1
+    )
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM tournament_events WHERE kind = 'question_failure'"
+        ).fetchone()[0]
+        == 0
+    )
 
 
 # --- M1-377: an ordinary lock-file failure is StorageFailure, never a raw OSError -----------

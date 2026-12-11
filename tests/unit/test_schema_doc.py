@@ -432,7 +432,7 @@ def test_the_report_manifest_fields_are_documented_and_nothing_else(report_dir: 
 
 
 def test_the_report_contract_names_every_state_axis_and_warning() -> None:
-    contract = _section("Report contract (`REPORT_SCHEMA_VERSION` 2)")
+    contract = _section("Report contract (`REPORT_SCHEMA_VERSION` 3)")
     for name in (*STATES, *AXES):
         assert f"`{name}`" in contract, name
     (warning_row,) = [

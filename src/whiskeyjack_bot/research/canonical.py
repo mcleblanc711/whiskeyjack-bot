@@ -219,11 +219,24 @@ def host_identity(value: str) -> str:
     Not a canonicalizer: nothing may store this. :func:`canonicalize_url` remains the only
     thing that decides what a document's ``canonical_url`` is.
     """
+    return dns_host_identity(value).removeprefix("www.")
+
+
+def dns_host_identity(value: str) -> str:
+    """:func:`host_identity` without the ``www.`` strip: every other fold, and total.
+
+    Split out for M1-369's registrable-domain key. The ``www.`` strip is a comparison
+    convention, and it is wrong exactly when ``www`` *is* the registrable label: ``gov.uk``,
+    ``gov.pl``, ``gov.br`` and ``gob.pe`` are public suffixes, so ``www.gov.uk`` is the
+    registrable domain of the UK government's site and ``gov.uk`` has none. The public-suffix
+    reduction already drops a ``www.`` that is a subdomain (``www.forbes.com`` to
+    ``forbes.com``), so the key needs no strip and is harmed by one. Like
+    :func:`host_identity`, nothing may store this.
+    """
     try:
-        identity = _canonical_host(value)
+        return _canonical_host(value)
     except CanonicalizationError:
-        identity = value.lower()
-    return identity.removeprefix("www.")
+        return value.lower()
 
 
 def _strip_tracking(query: str) -> str:

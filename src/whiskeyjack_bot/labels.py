@@ -19,10 +19,11 @@ version's :attr:`LabelSetVersion.sha256` is pinned in ``tests/unit/test_labels.p
 test compares the pins with :data:`LABEL_REGISTRY` as sets, so an edit to a published version and
 a new version added without a pin both fail it.
 
-**v1 registers no production label set** (owner decision, 2026-12-03). Each labeller brings its
-own vocabulary with it: M1-369 (publisher class), M1-368 (AskNews per-article signals), M1-207
-(question form) and M1-360 (evidence roles). Tests use a fixture registry through the
-``registry`` argument, which every writer and reader takes.
+**M1-615 registered no production label set** (owner decision, 2026-12-03): each labeller
+brings its own vocabulary. M1-369 registers ``publisher_class`` and ``resolution_source_match``;
+M1-368 (AskNews per-article signals), M1-207 (question form) and M1-360 (evidence roles) follow.
+Tests use a fixture registry through the ``registry`` argument, which every writer and reader
+takes.
 
 **A labelling is one coherent unit.** One writer call labels one id under one set version, and
 every row it writes carries the same ``labelling_id``. :func:`read_document_labels` and
@@ -242,8 +243,53 @@ def build_registry(*entries: LabelSetVersion) -> LabelRegistry:
     return LabelRegistry(tuple(sorted(entries, key=lambda entry: (entry.name, entry.version))))
 
 
-# v1 registers no production set (owner decision, 2026-12-03): each labeller adds its own.
-LABEL_REGISTRY: Final[LabelRegistry] = build_registry()
+# ── production label sets ─────────────────────────────────────────────────────
+# M1-615 shipped the registry empty (owner decision, 2026-12-03) so that each labeller brings
+# its own vocabulary. M1-369 registers the first two.
+
+# What kind of publisher a document came from (M1-369, D63 RQ2). A **type**, never a verdict:
+# no value scores credibility or judges by nationality or regime (D53). ``unlabelled`` is the
+# value for a domain the reviewed registry (``config/publisher_classes.yaml``) does not list,
+# never a guess; the registry itself may not assign it. ``forecasting_platform`` is not in the
+# backlog row's list (owner decision 2026-12-04, recorded as a deviation in the notes).
+PUBLISHER_CLASS_SET: Final = "publisher_class"
+PUBLISHER_CLASS_KEY: Final = "class"
+UNLABELLED_CLASS: Final = "unlabelled"
+PUBLISHER_CLASS_V1: Final[LabelSetVersion] = label_set_version(
+    PUBLISHER_CLASS_SET,
+    1,
+    "document",
+    {
+        PUBLISHER_CLASS_KEY: (
+            "aggregator",
+            "forecasting_platform",
+            "local_news",
+            "national_news",
+            "official",
+            "other",
+            "reference",
+            "social",
+            "specialist",
+            UNLABELLED_CLASS,
+            "wire",
+        )
+    },
+)
+
+# Whether a document's host is one the resolution criteria of its run's question name, by
+# ``research.quality``'s rule (M1-369, D63 RQ6). ``no_named_source``: the question names none.
+RESOLUTION_SOURCE_MATCH_SET: Final = "resolution_source_match"
+RESOLUTION_SOURCE_MATCH_KEY: Final = "match"
+RESOLUTION_SOURCE_MATCH_V1: Final[LabelSetVersion] = label_set_version(
+    RESOLUTION_SOURCE_MATCH_SET,
+    1,
+    "document",
+    {RESOLUTION_SOURCE_MATCH_KEY: ("match", "no_match", "no_named_source")},
+)
+
+LABEL_REGISTRY: Final[LabelRegistry] = build_registry(
+    PUBLISHER_CLASS_V1, RESOLUTION_SOURCE_MATCH_V1
+)
 
 
 # ── labellers and stored labellings ─────────────────────────────────────────
@@ -522,14 +568,14 @@ def append_question_labels(
 # ── the readers ──────────────────────────────────────────────────────────────
 
 
-def _read(
+def _read_all(
     conn: sqlite3.Connection,
     subject: LabelSubject,
     subject_id: object,
     label_set: object,
     label_set_version: object,
     registry: object,
-) -> StoredLabelling | None:
+) -> list[StoredLabelling]:
     if not isinstance(conn, sqlite3.Connection):
         raise LabelError("the ledger connection is not a sqlite3 connection")
     if not isinstance(registry, LabelRegistry):
@@ -566,12 +612,22 @@ def _read(
     # Every labelling is verified, not only the winner: a corrupt version or time on any row
     # could change which one wins.
     labellings = [_verified(subject, group, registry) for group in groups.values()]
-    if not labellings:
-        return None
-    return max(
+    return sorted(
         labellings,
         key=lambda item: (item.label_set_version, item.created_at_utc, item.labelling_id),
     )
+
+
+def _read(
+    conn: sqlite3.Connection,
+    subject: LabelSubject,
+    subject_id: object,
+    label_set: object,
+    label_set_version: object,
+    registry: object,
+) -> StoredLabelling | None:
+    labellings = _read_all(conn, subject, subject_id, label_set, label_set_version, registry)
+    return labellings[-1] if labellings else None
 
 
 def read_document_labels(
@@ -588,6 +644,24 @@ def read_document_labels(
     highest ``labelling_id``. With ``label_set_version`` it is the latest at that version.
     """
     return _read(conn, "document", document_id, label_set, label_set_version, registry)
+
+
+def read_document_labellings(
+    conn: sqlite3.Connection,
+    document_id: str,
+    label_set: str,
+    *,
+    label_set_version: int | None = None,
+    registry: LabelRegistry = LABEL_REGISTRY,
+) -> list[StoredLabelling]:
+    """Every labelling of ``document_id`` under ``label_set``, each verified, oldest first.
+
+    The order is :func:`read_document_labels`'s, so its answer is this list's last element.
+    For a caller whose own rule decides which labelling is current (M1-369: a publisher
+    registry's version outranks the clock), every candidate is verified here, not only the
+    one the timestamp would pick.
+    """
+    return _read_all(conn, "document", document_id, label_set, label_set_version, registry)
 
 
 def read_question_labels(

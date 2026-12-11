@@ -108,7 +108,7 @@ def test_report_honours_an_explicit_output_directory(seeded: Path, tmp_path: Pat
     destination = tmp_path / "elsewhere" / "run-1"
     assert main(["report", "--config", str(seeded), "--output", str(destination)]) == EXIT_OK
     manifest = json.loads((destination / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    assert manifest["report_schema_version"] == 2
+    assert manifest["report_schema_version"] == 3
     _, export_root = _paths(seeded)
     assert not export_root.exists() or list(export_root.iterdir()) == []
 

@@ -1767,6 +1767,12 @@ def run_once(
                         lens=lens,
                         forecaster=clients[0],
                     )
+            if clients is not None:
+                # M1-369 (review round 1, B1): label what this poll's research and lens stored,
+                # after every phase of the question and its checkpoints. Never raises.
+                from whiskeyjack_bot.research.document_labels import label_checkpointed_runs
+
+                label_checkpointed_runs(conn, question, now)
             heartbeat["at"] = utcnow().isoformat()
             append(conn, "heartbeat", "worker", heartbeat)
         heartbeat["complete"] = True

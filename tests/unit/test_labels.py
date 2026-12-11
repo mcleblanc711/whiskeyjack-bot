@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 from label_rows import (
+    existing_state,
     DOCS_RUN,
     ENCODINGS,
     FORM_V1,
@@ -46,8 +47,6 @@ from label_rows import (
 from source_rows import build_source_ledger
 
 import whiskeyjack_bot.ledger as ledger_module
-from whiskeyjack_bot.forecast.record import record_sha256
-from whiskeyjack_bot.forecast.store import read_forecast_record
 from whiskeyjack_bot.labels import (
     LABEL_REGISTRY,
     LabelError,
@@ -70,10 +69,16 @@ from whiskeyjack_bot.research.store import load_packet
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src" / "whiskeyjack_bot"
 TABLES = ("document_labels", "question_labels")
-# Every published (name, version) and its vocabulary digest. Empty in v1 (owner decision,
-# 2026-12-03). A labeller that registers a set version adds its pin here in the same change;
-# after that, an edit to the version's vocabulary fails this table, which is the point.
-PUBLISHED: dict[tuple[str, int], str] = {}
+# Every published (name, version) and its vocabulary digest. M1-615 shipped it empty (owner
+# decision, 2026-12-03); M1-369 added the first two. A labeller that registers a set version
+# adds its pin here in the same change; after that, an edit to the version's vocabulary fails
+# this table, which is the point.
+PUBLISHED: dict[tuple[str, int], str] = {
+    ("publisher_class", 1): "8ebbd6efbe5f27566f98e508158104e604b5d5c725a4cda78da2c5ca341eb9e6",
+    ("resolution_source_match", 1): (
+        "a0a3c381db25b3dd233b625cb426fe2b15587cc59c0ce8365dc307a772b198cc"
+    ),
+}
 
 
 @pytest.fixture
@@ -855,9 +860,15 @@ def test_every_published_set_version_is_pinned_and_none_has_changed() -> None:
     } == PUBLISHED
 
 
-def test_v1_registers_no_production_label_set() -> None:
-    """Owner decision 2026-12-03: each labeller (M1-369, M1-368, M1-207) brings its own."""
-    assert LABEL_REGISTRY.entries == ()
+def test_the_production_registry_holds_exactly_the_m1_369_sets() -> None:
+    """M1-615 shipped it empty on purpose; M1-369 is the first labeller to register a set.
+
+    The pin moved deliberately: a set added here without a labeller, or one dropped, fails.
+    """
+    assert [(entry.name, entry.version, entry.subject) for entry in LABEL_REGISTRY.entries] == [
+        ("publisher_class", 1, "document"),
+        ("resolution_source_match", 1, "document"),
+    ]
 
 
 def test_a_vocabulary_is_one_value_however_it_is_spelled() -> None:
@@ -940,38 +951,6 @@ def test_the_registry_refuses_a_repeated_version_and_a_set_on_two_subjects() -> 
 # ── AC3: nothing existing moves ──────────────────────────────────────────────
 
 
-def _existing_state(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Everything AC3 says must not move: objects, rows, packet hashes and record hashes."""
-    objects = sorted(
-        tuple(row)
-        for row in conn.execute(
-            "SELECT type, name, tbl_name, sql FROM sqlite_master "
-            "WHERE name NOT IN ('document_labels', 'question_labels') "
-            "AND tbl_name NOT IN ('document_labels', 'question_labels')"
-        )
-    )
-    tables = [row[1] for row in objects if row[0] == "table" and not row[1].startswith("sqlite_")]
-    rows = {
-        table: conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
-        for table in tables
-        if table != "schema_migrations"
-    }
-    runs = conn.execute(
-        "SELECT question_id, retrieval_run_id FROM research_runs ORDER BY retrieval_run_id"
-    ).fetchall()
-    packets = {
-        run_id: packet_sha256(
-            load_packet(conn, question_id=question_id, retrieval_run_ids=[run_id])
-        )
-        for question_id, run_id in runs
-    }
-    records = {}
-    for (record_id,) in conn.execute("SELECT record_id FROM forecast_records ORDER BY 1"):
-        record = read_forecast_record(conn, record_id)
-        records[record_id] = (record_sha256(record), record.research_packet_sha256)
-    return {"objects": objects, "rows": rows, "packets": packets, "records": records}
-
-
 def test_a_021_ledger_upgrades_to_022_with_nothing_existing_moved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -986,7 +965,7 @@ def test_a_021_ledger_upgrades_to_022_with_nothing_existing_moved(
         old = connect(path)
         try:
             assert old.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == 21
-            before = _existing_state(old)
+            before = existing_state(old)
             assert not old.execute(
                 "SELECT 1 FROM sqlite_master WHERE name IN ('document_labels', 'question_labels')"
             ).fetchall()
@@ -998,13 +977,13 @@ def test_a_021_ledger_upgrades_to_022_with_nothing_existing_moved(
     assert initialize_ledger(path) == 22
     new = connect(path)
     try:
-        assert _existing_state(new) == before
+        assert existing_state(new) == before
         # And the upgraded ledger takes labels on what it already held.
         (document_id,) = new.execute(
             "SELECT document_id FROM research_documents ORDER BY document_id LIMIT 1"
         ).fetchone()
         written = _doc(new, document_id)
-        assert _existing_state(new) == before
+        assert existing_state(new) == before
         assert (
             read_document_labels(new, document_id, "fixture_publisher", registry=REGISTRY)
             == written
@@ -1063,3 +1042,6 @@ def test_importing_forecast_inputs_does_not_load_the_labels_module() -> None:
     # The witness that the measurement measured something.
     assert "whiskeyjack_bot.forecast.inputs" in loaded
     assert "whiskeyjack_bot.labels" not in loaded
+    # M1-369's labellers too (its AC6: no model input changes).
+    assert "whiskeyjack_bot.research.publishers" not in loaded
+    assert "whiskeyjack_bot.research.document_labels" not in loaded

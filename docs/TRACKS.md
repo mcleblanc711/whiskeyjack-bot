@@ -51,6 +51,8 @@ near zero this time, with no other lane open when it started and one when it mer
 
 *(Swept the **M1-374** rows (PR #166, round-5 approve, `1ce2d89`; hotfix PR #167, `39f39c0`, 2026-12-02) and the **M1-614** row (PR #165, `4809d7a`, 2026-12-02) on `feat/m1-615-label-sidecars`. Checked before the edit: `git branch -r --no-merged origin/master` was empty, so no unmerged ref carries these rows, and their remote branches (`feat/m1-374-acknowledge-comment-absence`, `feat/m1-374-users-me-slash`, `feat/m1-614-forecast-arms`, `docs/m1-614-followup-rows`) are deleted with this change. Until it merges, `origin/master` still holds the exact rows, so `tracks.py` treats them as landed.)*
 
+*(Swept the **M1-615** row (PR #169, round-3 approve, `2ae94a5`, 2026-12-03; migration `022` live). Checked before the edit: `git branch -r --no-merged origin/master` was empty, so no unmerged ref carries the row, and `origin/feat/m1-615-label-sidecars` is deleted with this change. `023` remains the next free migration number.)*
+
 ## Standing claims
 
 | Claim | Held by | Notes |
