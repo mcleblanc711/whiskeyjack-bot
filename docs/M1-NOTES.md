@@ -18915,7 +18915,7 @@ always further draws after the kind, so this does not apply.
 - **The old strategy under the same test:** `identity` took 520 of 1,000. Every other kind had
   47–100.
 
-### Decision — 1,000 draws, with bounds that hold for every seed, not just the fixed one
+### Decision — 1,000 draws, with bounds that held across all 30 measured seeds, not just the fixed one
 
 The AC asks for a derandomized test, and it is derandomized. But a derandomized draw here is
 **not** stable across contexts:
@@ -18987,3 +18987,11 @@ Every property in the file was run 20 times under the `dev` profile, against the
 1,000-draw test (2026-12-11). Result: **20 of 20 runs exit 0, 10 passed each**, 39–44 s a run.
 The reach test is derandomized, so it adds no variance of its own across those runs. The 20 runs
 check that the other nine properties are unchanged by the strategy reorder.
+
+### Review
+
+Round 1 **APPROVE** on `5580995`, no blockers. Its one note was taken before the merge: the
+decision heading said the bounds hold "for every seed". They held across the 30 seeds measured,
+which is all the evidence shows. The reviewer also reproduced the M1-378 collision
+(`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
+branch. That is M1-378's, next, on its own branch.
