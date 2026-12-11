@@ -18867,8 +18867,7 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
 
 **What shipped.** `tournament.py:worker_lock` now refuses every `OSError` other than contention
 as `StorageFailure` (a `TournamentError`), raised `from None`:
-- creating the lock directory or opening the lock file: "cannot open the tournament worker lock
-  at <path>";
+- creating the lock directory or opening the lock file: "cannot open the tournament worker lock";
 - taking the lock: "cannot take ...";
 - releasing it after a block that succeeded: "cannot release ...".
 
@@ -18879,11 +18878,20 @@ and `acknowledge_comment_absence`, inherit the change; none of them needed editi
 **Reproduced before the fix (2026-12-11):** each simulated failure escaped all three callers as
 a raw `OSError` (eleven of the new tests failed; the contention test passed).
 
-### Decision — the path is rendered
+### Decision — the message is constant; the path is not rendered
 
-The AC permits it, and the M1-401 carve-out asks for it: a lock failure without its path cannot
-be fixed. The OS's own text (`strerror`) is never rendered or chained; the tests plant a marker
-there and assert it reaches neither the message nor the formatted traceback.
+The AC says the lock path *may* be rendered under the M1-401 carve-out. It is not, for a reason
+specific to this error type: M1-325 records a `TournamentError`'s text in the ledger as the
+question's `question_failure` reason, and `test_question_failure_reason`'s source scan holds
+every `TournamentError` raise to a constant message by construction. The first draft of this
+item rendered the path, and that scan refused it. The gate caught it before any review.
+A constant message satisfies the AC's "may" and keeps the existing invariant, so this is the
+stricter reading. The path is still recoverable: the lock is the configured
+`storage.sqlite_path` with the suffix `.worker.lock`.
+
+The OS's own text (`strerror`) is never rendered or chained either. The tests plant a marker
+there and assert it reaches neither the message nor the formatted traceback, and they assert
+each message is exactly one of the three constants.
 
 ### Decision — `BlockingIOError` is caught first
 

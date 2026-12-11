@@ -125,14 +125,14 @@ def worker_lock(path: Path) -> Iterator[None]:
         path.parent.mkdir(parents=True, exist_ok=True)
         stream = path.open("a")
     except OSError:
-        raise StorageFailure(f"cannot open the tournament worker lock at {path}") from None
+        raise StorageFailure("cannot open the tournament worker lock") from None
     with stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise TournamentError("a tournament worker is already running") from None
         except OSError:
-            raise StorageFailure(f"cannot take the tournament worker lock at {path}") from None
+            raise StorageFailure("cannot take the tournament worker lock") from None
         try:
             yield
         except BaseException:
@@ -142,7 +142,7 @@ def worker_lock(path: Path) -> Iterator[None]:
         try:
             fcntl.flock(stream, fcntl.LOCK_UN)
         except OSError:
-            raise StorageFailure(f"cannot release the tournament worker lock at {path}") from None
+            raise StorageFailure("cannot release the tournament worker lock") from None
 
 
 def _confirmed(conn: sqlite3.Connection, record_id: str) -> bool:

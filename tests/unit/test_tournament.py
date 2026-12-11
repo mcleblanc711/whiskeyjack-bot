@@ -3691,7 +3691,13 @@ def _assert_storage_failure(raised: BaseException) -> None:
     import traceback
 
     assert type(raised) is StorageFailure
-    assert "worker lock" in str(raised)
+    # Constant, path included: M1-325 persists a TournamentError's text as the question's
+    # failure reason, and test_question_failure_reason's source scan holds every raise to it.
+    assert str(raised) in {
+        "cannot open the tournament worker lock",
+        "cannot take the tournament worker lock",
+        "cannot release the tournament worker lock",
+    }
     assert raised.__cause__ is None and raised.__suppress_context__
     rendered = "".join(traceback.format_exception(type(raised), raised, raised.__traceback__))
     assert _LOCK_DETAIL not in str(raised) and _LOCK_DETAIL not in rendered
