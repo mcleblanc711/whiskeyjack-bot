@@ -3640,3 +3640,155 @@ def test_another_command_keeps_argparse_s_own_message(capsys: Any) -> None:
     with pytest.raises(SystemExit):
         cli.main(["tournament", "status", "--zq7-unknown"])
     assert "unrecognized arguments: --zq7-unknown" in capsys.readouterr().err
+
+
+# --- M1-377: an ordinary lock-file failure is StorageFailure, never a raw OSError -----------
+
+_LOCK_DETAIL = "zq7-lock-detail"  # an OSError's own text; it must reach no message or traceback
+
+
+def _lock_path(config: Any) -> Path:
+    return Path(config.storage.sqlite_path.with_suffix(".worker.lock"))
+
+
+def _fail_lock_stage(monkeypatch: pytest.MonkeyPatch, config: Any, stage: str) -> None:
+    """Simulate one ordinary failure of the lock file, as an unwritable directory, a
+    permission change or an I/O error produces, and nothing else."""
+    lock = _lock_path(config)
+    error = OSError(5, _LOCK_DETAIL)
+    if stage == "mkdir":
+        real_mkdir = Path.mkdir
+
+        def mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == lock.parent:
+                raise PermissionError(13, _LOCK_DETAIL)
+            real_mkdir(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+    elif stage == "open":
+        real_open = Path.open
+
+        def open_(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == lock:
+                raise PermissionError(13, _LOCK_DETAIL)
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_)
+    else:
+        real_flock = whiskeyjack_tournament.fcntl.flock
+        wanted = whiskeyjack_tournament.fcntl.LOCK_UN if stage == "unlock" else None
+
+        def flock(stream: Any, operation: int) -> None:
+            if (wanted is None and operation != whiskeyjack_tournament.fcntl.LOCK_UN) or (
+                operation == wanted
+            ):
+                raise error
+            real_flock(stream, operation)
+
+        monkeypatch.setattr(whiskeyjack_tournament.fcntl, "flock", flock)
+
+
+_STAGE_MESSAGE = {
+    "mkdir": "cannot open the tournament worker lock",
+    "open": "cannot open the tournament worker lock",
+    "flock": "cannot take the tournament worker lock",
+    "unlock": "cannot release the tournament worker lock",
+}
+
+
+def _assert_storage_failure(raised: BaseException, stage: str) -> None:
+    import traceback
+
+    assert type(raised) is StorageFailure
+    # Constant, the path included, and exactly the one for the stage that failed: M1-325
+    # persists a TournamentError's text as the question's failure reason, and
+    # test_question_failure_reason's source scan holds every raise to a constant.
+    assert str(raised) == _STAGE_MESSAGE[stage]
+    assert raised.__cause__ is None and raised.__suppress_context__
+    rendered = "".join(traceback.format_exception(type(raised), raised, raised.__traceback__))
+    assert _LOCK_DETAIL not in str(raised) and _LOCK_DETAIL not in rendered
+
+
+def _call_run_once(case: Any) -> Any:
+    return poll(case)
+
+
+def _call_reconcile_restored(case: Any) -> Any:
+    from whiskeyjack_bot.restore import reconcile_restored
+
+    conn, config, platform, _news, _model = case
+    return reconcile_restored(conn, config, platform)
+
+
+def _call_acknowledge(case: Any) -> Any:
+    return _acknowledge(case, _stuck_comment(case))
+
+
+@pytest.mark.parametrize("stage", ["mkdir", "open", "flock"])
+@pytest.mark.parametrize(
+    "call",
+    [_call_run_once, _call_reconcile_restored, _call_acknowledge],
+    ids=["run_once", "reconcile_restored", "acknowledge_comment_absence"],
+)
+def test_a_lock_file_failure_reaches_every_caller_as_storage_failure(
+    case: Any, monkeypatch: pytest.MonkeyPatch, stage: str, call: Any
+) -> None:
+    """M1-377. Only lock contention was turned into a TournamentError; every other OSError
+    from creating the directory, opening the file or taking the lock escaped raw, and the
+    CLI then printed only its type name."""
+    if call is _call_acknowledge:
+        record_id = _stuck_comment(case)
+        _fail_lock_stage(monkeypatch, case[1], stage)
+        with pytest.raises(TournamentError) as raised:
+            _acknowledge(case, record_id)
+    else:
+        _fail_lock_stage(monkeypatch, case[1], stage)
+        with pytest.raises(TournamentError) as raised:
+            call(case)
+    _assert_storage_failure(raised.value, stage)
+
+
+def test_contention_keeps_its_refusal_and_is_not_a_storage_failure(case: Any) -> None:
+    with whiskeyjack_tournament.worker_lock(_lock_path(case[1])):
+        with pytest.raises(
+            TournamentError, match="^a tournament worker is already running$"
+        ) as raised:
+            poll(case)
+    assert type(raised.value) is TournamentError
+
+
+def test_an_unlock_failure_after_a_completed_body_is_storage_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = tmp_path / "ledger.worker.lock"
+
+    class _Config:
+        class storage:
+            sqlite_path = tmp_path / "ledger.sqlite3"
+
+    _fail_lock_stage(monkeypatch, _Config, "unlock")
+    with pytest.raises(TournamentError) as raised:
+        with whiskeyjack_tournament.worker_lock(lock):
+            pass
+    _assert_storage_failure(raised.value, "unlock")
+
+
+def test_an_unlock_failure_never_replaces_the_bodys_own_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the file releases the lock regardless; the error the caller needs is the one
+    the body raised, not the unlock's."""
+    lock = tmp_path / "ledger.worker.lock"
+
+    class _Config:
+        class storage:
+            sqlite_path = tmp_path / "ledger.sqlite3"
+
+    _fail_lock_stage(monkeypatch, _Config, "unlock")
+    with pytest.raises(StorageFailure, match="^the body's own failure$"):
+        with whiskeyjack_tournament.worker_lock(lock):
+            raise StorageFailure("the body's own failure")
+    # The lock was released by the close: a second holder takes it at once.
+    monkeypatch.undo()
+    with whiskeyjack_tournament.worker_lock(lock):
+        pass

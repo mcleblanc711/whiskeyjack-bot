@@ -742,6 +742,89 @@ def test_the_chain_refuses_to_grow_past_the_largest_storable_version(
     assert not conn.in_transaction
 
 
+def _draft_with_ids(question_id: int, post_id: int) -> ForecastRecordDraft:
+    """A draft whose three copies of the question id agree, as a Metaculus payload builds one."""
+    return _draft(
+        question=_question(question_id=question_id, post_id=post_id),
+        generation=_generation(forecast=_response(question_id=question_id)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "build"),
+    [
+        # Built through the validated path: a Metaculus payload carrying these ids gets here.
+        ("question_id", lambda: _draft_with_ids(2**63, POST_ID)),
+        ("question_id", lambda: _draft_with_ids(-1, POST_ID)),
+        ("question_id", lambda: _draft_with_ids(0, POST_ID)),
+        ("post_id", lambda: _draft_with_ids(QUESTION_ID, 2**63)),
+        ("post_id", lambda: _draft_with_ids(QUESTION_ID, 0)),
+        # pydantic's lax int coerces a bool, so a bool arrives only past validation. The
+        # range check alone would admit True (it is 1); only the type check refuses it.
+        ("question_id", lambda: _draft().model_copy(update={"question_id": True})),
+        ("post_id", lambda: _draft().model_copy(update={"post_id": True})),
+    ],
+    ids=[
+        "question_2**63",
+        "question_-1",
+        "question_0",
+        "post_2**63",
+        "post_0",
+        "question_bool",
+        "post_bool",
+    ],
+)
+def test_an_id_the_ledger_cannot_store_is_refused_before_any_sql(
+    conn: sqlite3.Connection, field: str, build: Any
+) -> None:
+    """M1-375, as a regression.
+
+    An id at or above ``2**63`` made ``sqlite3`` raise a raw ``OverflowError`` at bind time,
+    which is neither this module's error nor a ``sqlite3.Error``. ``-1`` and ``0`` were refused,
+    but only by the ledger's foreign key, after the transaction opened. Now each is this
+    module's error, its message names the field and never the value, and no SQL statement
+    runs at all.
+    """
+    draft = build()
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(ForecastRecordError, match=f"^{field} must be an integer") as caught:
+            append_forecast_version(conn, forecast_config=FORECAST_CONFIG, draft=draft)
+    finally:
+        conn.set_trace_callback(None)
+    assert statements == []
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ or caught.value.__context__ is None
+    for value in ("9223372036854775808", "-1", "True"):
+        assert value not in str(caught.value)
+    assert conn.execute("SELECT COUNT(*) FROM forecast_records").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("stored_id", [1, 2**63 - 1], ids=["smallest", "largest"])
+def test_the_smallest_and_largest_storable_ids_are_stored(
+    conn: sqlite3.Connection, stored_id: int
+) -> None:
+    """The boundary's other side: ``1`` and ``2**63 - 1`` are valid ids, not refusals."""
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO research_runs "
+            "(retrieval_run_id, provider, started_at_utc, created_at_utc, question_id) "
+            "VALUES (?, 'exa', ?, ?, ?)",
+            ("run-boundary", TIMESTAMP, TIMESTAMP, stored_id),
+        )
+    stored = append_forecast_version(
+        conn,
+        forecast_config=FORECAST_CONFIG,
+        draft=_draft(
+            question=_question(question_id=stored_id, post_id=stored_id),
+            generation=_generation(forecast=_response(question_id=stored_id)),
+            retrieval_run_id="run-boundary",
+        ),
+    )
+    assert (stored.question_id, stored.post_id) == (stored_id, stored_id)
+
+
 def test_a_row_whose_record_json_is_not_canonical_is_refused(conn: sqlite3.Connection) -> None:
     record = assign_identity(
         _draft(), record_id=mint_record_id(), forecast_version=1, parent_record_id=None

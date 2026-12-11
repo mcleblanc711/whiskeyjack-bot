@@ -365,6 +365,29 @@ def _require_draft(draft: object) -> ForecastRecordDraft:
     return require_unassigned_draft(draft)
 
 
+def _require_storable_ids(draft: ForecastRecordDraft) -> None:
+    """Refuse a question or post id the ledger cannot store, before any SQL runs (M1-375).
+
+    Both ids come from a Metaculus payload, which is untrusted, and the draft model types
+    them as a bare ``int``. An id at or above ``2**63`` made ``sqlite3`` raise a raw
+    ``OverflowError`` at bind time -- not this module's error and not a ``sqlite3.Error`` --
+    and one below 1 was refused only by the ledger's foreign key, inside the transaction.
+    The type test is separate from the range test on purpose: ``True`` is in range (it is
+    1), and only ``type(...) is int`` refuses it. The messages name the field, never the
+    value.
+    """
+    question_id = draft.question_id
+    if type(question_id) is not int:
+        raise ForecastRecordError("question_id must be an integer, not another type")
+    if not 1 <= question_id <= _SQLITE_INT_MAX:
+        raise ForecastRecordError("question_id must be an integer from 1 to 2**63 - 1")
+    post_id = draft.post_id
+    if type(post_id) is not int:
+        raise ForecastRecordError("post_id must be an integer, not another type")
+    if not 1 <= post_id <= _SQLITE_INT_MAX:
+        raise ForecastRecordError("post_id must be an integer from 1 to 2**63 - 1")
+
+
 def append_forecast_version(
     conn: sqlite3.Connection,
     *,
@@ -398,6 +421,7 @@ def append_forecast_version(
     """
     connection = _require_connection(conn)
     validated = _require_draft(draft)
+    _require_storable_ids(validated)
     _require_valid_output(validated, forecast_config)
     if call is None:
         call = ModelCall()
