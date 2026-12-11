@@ -862,6 +862,29 @@ def test_astra_reserves_at_least_five_times_what_sol_does_for_the_same_prompt(
     assert astra >= 5 * sol - 5
 
 
+def test_gpt_6_2_astra_holds_four_fifths_of_astra_plus_its_extra_byte(
+    case: Any, monkeypatch: Any
+) -> None:
+    """M1-412 AC1 as amended after review round 1, on the real reservation path.
+
+    8/40 is 0.8 of 10/50, but the estimator bounds every request byte, and the 6.2 body is one
+    byte longer (`gpt-6.2-astra` is two bytes longer than `gpt-6-astra`; `8`/`40` one shorter than
+    `10`/`50`). So the hold is 0.8 of Astra's plus that byte at $8/M -- 8 microdollars --
+    within the ceil() of each side, and always strictly less than Astra's.
+    """
+    conn, config, *_ = case
+    sent = _fake_openrouter(monkeypatch, config)
+    astra = _held_for_one_unpriced_call(
+        conn, _with_model(config, "openrouter/openai/gpt-6-astra"), "42:astra"
+    )
+    newer = _held_for_one_unpriced_call(
+        conn, _with_model(config, "openrouter/openai/gpt-6.2-astra"), "42:astra-6.2"
+    )
+    assert [body["model"] for body in sent] == ["openai/gpt-6-astra", "openai/gpt-6.2-astra"]
+    assert 0.8 * astra + 8 - 1 <= newer <= 0.8 * astra + 8 + 1
+    assert newer < astra
+
+
 def test_the_activation_ceiling_is_eighty_dollars_exactly(case: Any) -> None:
     """M1-408 raised the Launch maximum to $40 for the Astra switch; M1-354 raises it to $80
     under D51, the owner's approval with the funding grant (2026-09-27).

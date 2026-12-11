@@ -27,6 +27,7 @@ from strategies import HOSTILE_TEXT  # type: ignore[import-not-found]
 
 SOL = PRICED_MODELS["openrouter/openai/gpt-5.6-sol"]
 ASTRA = PRICED_MODELS["openrouter/openai/gpt-6-astra"]
+ASTRA_6_2 = PRICED_MODELS["openrouter/openai/gpt-6.2-astra"]
 
 MESSAGES = st.lists(
     st.fixed_dictionaries({"role": st.sampled_from(["system", "user"]), "content": HOSTILE_TEXT}),
@@ -70,6 +71,24 @@ def test_astra_reserves_at_least_five_times_sol_for_the_same_messages(
     sol = reservation_estimate_usd(build_request(messages, SOL), SOL)
     astra = reservation_estimate_usd(build_request(messages, ASTRA), ASTRA)
     assert astra >= 5 * sol * (1 - 1e-12)
+
+
+@given(messages=MESSAGES)
+def test_gpt_6_2_astra_reserves_four_fifths_of_astra_for_the_same_messages(
+    messages: list[Any],
+) -> None:
+    """M1-412: 8/40 is 0.8 of 10/50 on both sides. Not exactly 0.8 of the total, because the
+    6.2 request is itself longer (its ID is two bytes longer, its prices one byte shorter) and
+    its own input price charges for that; the difference is bounded by those bytes."""
+    astra = reservation_estimate_usd(build_request(messages, ASTRA), ASTRA)
+    request = build_request(messages, ASTRA_6_2)
+    newer = reservation_estimate_usd(request, ASTRA_6_2)
+    extra = len(canonical(request).encode()) - len(
+        canonical(build_request(messages, ASTRA)).encode()
+    )
+    assert extra == 1
+    assert math.isclose(newer, 0.8 * astra + extra * 8 / 1_000_000, rel_tol=1e-12)
+    assert newer < astra
 
 
 @given(messages=MESSAGES)

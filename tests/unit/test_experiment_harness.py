@@ -649,6 +649,21 @@ def test_a_question_that_opened_before_the_model_was_in_service_is_refused(
     assert leakage_reason(record.question, record.question.open_time) is None
 
 
+def test_gpt_6_2_astra_is_refused_for_a_question_that_opened_before_2026_11_18(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """M1-412: the registered instant itself, not a monkeypatched one, and both sides of it."""
+    newer = "openrouter/openai/gpt-6.2-astra"
+    instant = MODEL_IN_SERVICE[newer]
+    question = read_forecast_record(live, case.record_id).question
+    before = question.model_copy(update={"open_time": instant - timedelta(seconds=1)})
+    at = question.model_copy(update={"open_time": instant})
+    assert leakage_reason(before, instant) == "model_not_in_service"
+    assert leakage_reason(at, instant) is None
+    # And an arm naming it is admitted by the spec, which refuses a model with no instant.
+    assert _loaded(case, tmp_path, model=newer).spec.model == newer
+
+
 def test_a_question_with_no_open_time_is_refused(case: LiveCase, live: sqlite3.Connection) -> None:
     question = read_forecast_record(live, case.record_id).question
     assert leakage_reason(

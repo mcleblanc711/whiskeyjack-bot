@@ -158,6 +158,7 @@ def test_the_estimate_moves_only_by_the_effort_strings_bytes(model: str) -> None
     expected = {
         "openrouter/openai/gpt-5.6-sol": {"medium": 68_702, "high": 68_698},
         "openrouter/openai/gpt-6-astra": {"medium": 343_520, "high": 343_500},
+        "openrouter/openai/gpt-6.2-astra": {"medium": 274_824, "high": 274_808},
     }[model]
     assert micro == expected
     # Two bytes of input at the model's prompt price, and nothing from the output term.
