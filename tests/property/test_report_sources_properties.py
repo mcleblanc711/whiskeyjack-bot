@@ -44,7 +44,9 @@ from whiskeyjack_bot.report import (
 
 CANARY = "zqx-source-canary-807"
 PROVIDERS = ("asknews", "exa", "structured", UNSTORED, HASH_MISMATCH)
-CLASSES = (UNLABELLED, "wire", "official")
+# Drawn from the production vocabulary (M1-369), so the class rows exercise real values.
+CLASSES = (UNLABELLED, "wire", "official", "forecasting_platform")
+REGISTRIES = (None, "publisher-class-registry/v1/sha256:" + "a" * 64, "registry-b")
 # A small pool, so cited entries repeat bytes within and across records.
 HASHES = tuple(f"{index:064x}" for index in range(6))
 TOURNAMENTS = ("33125", "33122", "33125", "bot-testing-area")
@@ -65,6 +67,7 @@ def supplied_for(draw: st.DrawFn) -> tuple[SuppliedSource, ...]:
                 provider=provider,
                 publisher_class=UNLABELLED if is_reserved else draw(st.sampled_from(CLASSES)),
                 cited=draw(st.booleans()),
+                publisher_class_registry=None if is_reserved else draw(st.sampled_from(REGISTRIES)),
             )
         )
     return tuple(entries)
@@ -208,7 +211,14 @@ def test_the_block_rebuilt_from_records_jsonl_is_byte_identical(
 
 
 _FACT_FIELDS = ("record_id", "supplied", "load_bearing_background_only", "unsupplied_citations")
-_ENTRY_FIELDS = ("source_id", "content_sha256", "provider", "publisher_class", "cited")
+_ENTRY_FIELDS = (
+    "source_id",
+    "content_sha256",
+    "provider",
+    "publisher_class",
+    "cited",
+    "publisher_class_registry",
+)
 # JSON's two container shapes, each carrying the canary: what a field rebuilt from a parsed
 # records.jsonl line can be when the line is not what it claims (review round 1, B2).
 _JSON_SHAPES: dict[str, Any] = {"list": [CANARY], "object": {"key": CANARY}}
@@ -239,6 +249,10 @@ def _malformed(base: SourceFacts, how: str) -> list[Any]:
         supplied = (SuppliedSource("src-001", HASHES[0], "asknews", " ", True),)
     elif how == "reserved_class":
         supplied = (SuppliedSource("src-001", HASHES[0], UNSTORED, CANARY, True),)
+    elif how == "registry":
+        supplied = (SuppliedSource("src-001", HASHES[0], "asknews", UNLABELLED, True, " \t"),)
+    elif how == "reserved_registry":
+        supplied = (SuppliedSource("src-001", HASHES[0], UNSTORED, UNLABELLED, True, CANARY),)
     elif how == "cited":
         supplied = (SuppliedSource("src-001", HASHES[0], "asknews", UNLABELLED, 1),)  # type: ignore[arg-type]
     elif how == "repeat":
@@ -272,6 +286,8 @@ _HOWS = (
     "hash",
     "class",
     "reserved_class",
+    "registry",
+    "reserved_registry",
     "cited",
     "repeat",
     "entry_type",

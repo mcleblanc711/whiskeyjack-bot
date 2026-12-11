@@ -54,7 +54,7 @@ and bumping one never bumps another.
 | `MODEL_OUTPUT_SCHEMA_VERSION` | `1.0.0` | `forecast/artifacts.py:MODEL_OUTPUT_SCHEMA_VERSION` | The raw model-output artifact (`forecast_records.raw_output_path`). |
 | `SNAPSHOT_SCHEMA_VERSION` | `1.0.0` | `metaculus/snapshots.py:SNAPSHOT_SCHEMA_VERSION` | Question snapshot files written by `questions fetch` and the tournament worker. |
 | `EXPORT_SCHEMA_VERSION` | `1` | `export.py:EXPORT_SCHEMA_VERSION` | The export contract below. |
-| `REPORT_SCHEMA_VERSION` | `2` | `report.py:REPORT_SCHEMA_VERSION` | The report contract below. 2 (M5-807): the sources block in `report.json` and each record's supplied sources in `records.jsonl`. |
+| `REPORT_SCHEMA_VERSION` | `3` | `report.py:REPORT_SCHEMA_VERSION` | The report contract below. 2 (M5-807): the sources block in `report.json` and each record's supplied sources in `records.jsonl`. 3 (M1-369): publisher classes read from the stored `publisher_class` labels, each supplied source's `publisher_class_registry`, and `sources.parameters.publisher_class_registries`. |
 | `REGISTRY_SCHEMA_VERSION` | `1` | `research/locales.py:REGISTRY_SCHEMA_VERSION` | The `schema_version` the locale registry (`config/locales.yaml`, M1-356) must declare. Not hashed into anything: a lens run records the registry file's own sha256. |
 | `ARM_SPEC_SCHEMA_VERSION` | `1.0.0` | `experiment/spec.py:ARM_SPEC_SCHEMA_VERSION` | The `spec_schema_version` a replay arm spec (M5-806) must declare. Part of the hashed spec, so it is inside every `arm_sha256`. |
 | `EXPERIMENT_STORE_SCHEMA_VERSION` | `1` | `experiment/arm_store.py:EXPERIMENT_STORE_SCHEMA_VERSION` | The experiment store's own schema (M5-806), recorded in its `experiment_schema` table with the checksum of `experiment/store_schema_001.sql`. A separate file from the ledger, never migrated by `init-ledger`; see [Experiment store](#experiment-store-experiment_store_schema_version-1). |
@@ -645,7 +645,7 @@ snapshot; never mutates the `.db` or `-wal`.
 | `tables[].row_count` | Rows exported. |
 | `tables[].sha256` | Digest of the file's bytes. |
 
-## Report contract (`REPORT_SCHEMA_VERSION` 2)
+## Report contract (`REPORT_SCHEMA_VERSION` 3)
 
 `whiskeyjack-bot report --config PATH [--output DIR]` (`report.py:write_report`, M5-804). The
 attribution report dataset: outcomes grouped by the attribution axes, with counts,
@@ -772,7 +772,8 @@ members, written `<exclusion>`.
 | `supplied_sources[].source_id` | The id the forecast's claims cite it by. |
 | `supplied_sources[].content_sha256` | The recorded digest of its bytes, in canonical lowercase hex (`research/store.py:canonical_sha256`); a recorded value that is not a hex digest refuses the report. |
 | `supplied_sources[].provider` | Its provider bucket: the stored run's provider, `unstored` or `hash_mismatch`. |
-| `supplied_sources[].publisher_class` | Its publisher-class bucket; `unlabelled` until M1-369. |
+| `supplied_sources[].publisher_class` | Its publisher-class bucket: the latest `publisher_class` labelling at vocabulary version 1, read through `labels.read_document_labels` (M1-369); `unlabelled` when it has none, when the registry does not list its domain, and for `unstored` and `hash_mismatch`. |
+| `supplied_sources[].publisher_class_registry` | The labeller string of that labelling (`publisher-class-registry/v<N>/sha256:<hex>`), or null when the document has no labelling or is `unstored`/`hash_mismatch`. |
 | `supplied_sources[].cited` | True when at least one claim cites it. |
 | `load_bearing_background_only` | `all`, `some` or `none`: how many load-bearing facts cite only the question background. |
 | `unsupplied_citations` | Citations of an id that was neither supplied nor the background. |
@@ -848,7 +849,8 @@ members, written `<exclusion>`.
 | `sources.parameters` | The block's fixed rules. |
 | `sources.parameters.distinct_by` | `content_sha256`: what makes two cited documents one. |
 | `sources.parameters.sample_unit` | Why a row's `n` counts forecasts. |
-| `sources.parameters.publisher_class_labeller` | The labeller applied, or null (every document `unlabelled`). |
+| `sources.parameters.publisher_class_labeller` | The label set and vocabulary version read: `publisher_class/v1`. |
+| `sources.parameters.publisher_class_registries` | The distinct registries that classified the included supplied documents, sorted; empty when none was labelled. |
 | `sources.parameters.unlabelled_class` | `unlabelled`. |
 | `sources.parameters.reserved_provider_buckets` | `unstored` and `hash_mismatch`. |
 | `sources.parameters.background_only_rule` | The two background-only readings, in words. |

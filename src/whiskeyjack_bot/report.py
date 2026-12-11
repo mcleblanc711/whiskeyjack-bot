@@ -75,6 +75,13 @@ from whiskeyjack_bot.export import ExportError, canonical_json
 from whiskeyjack_bot.forecast.record import ForecastRecordError, record_sha256
 from whiskeyjack_bot.forecast.schema import BinaryForecastResponse
 from whiskeyjack_bot.forecast.store import read_forecast_record, read_model_call
+from whiskeyjack_bot.labels import (
+    PUBLISHER_CLASS_KEY,
+    PUBLISHER_CLASS_SET,
+    UNLABELLED_CLASS,
+    LabelError,
+    read_document_labels,
+)
 from whiskeyjack_bot.ledger import LEDGER_SCHEMA_VERSION, connect_readonly
 from whiskeyjack_bot.lifecycle import (
     LifecycleError,
@@ -91,7 +98,7 @@ from whiskeyjack_bot.platform_scores import (
 )
 from whiskeyjack_bot.query.citations import claims_of, join_citations
 from whiskeyjack_bot.query.errors import LedgerQueryError
-from whiskeyjack_bot.research.model import ResearchDocument, RetrievalProvider
+from whiskeyjack_bot.research.model import RetrievalProvider
 from whiskeyjack_bot.research.store import StoreError, canonical_sha256, load_stored_documents
 from whiskeyjack_bot.resolution import RESOLUTION_KINDS
 from whiskeyjack_bot.scoring import LOCAL_METRICS
@@ -101,8 +108,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 # 2: the sources block in report.json and the per-record source entries in records.jsonl
-# (M5-807).
-REPORT_SCHEMA_VERSION: Final = 2
+# (M5-807). 3: publisher classes are read from the stored ``publisher_class`` labels (M1-369),
+# each supplied source names the registry that classified it, and the sources block's
+# parameters list those registries.
+REPORT_SCHEMA_VERSION: Final = 3
 
 RECORDS_FILENAME: Final = "records.jsonl"
 REPORT_FILENAME: Final = "report.json"
@@ -210,15 +219,14 @@ _PROVIDER_BUCKETS: Final[frozenset[str]] = _RETRIEVAL_PROVIDERS | frozenset(
     RESERVED_PROVIDER_BUCKETS
 )
 
-# The class of every document no labeller has classified. Until M1-369 registers a labeller,
-# that is every document; a reserved-bucket document is never labelled (there is no stored
-# document to label).
-UNLABELLED: Final = "unlabelled"
-PublisherClassLabeller = Callable[[ResearchDocument], str]
-# The name of the labeller the report applies, carried in report.json's parameters. None until
-# M1-369: a class row keyed `unlabelled` then holds every document, by construction.
-PUBLISHER_CLASS_LABELLER: Final[str | None] = None
-_LABELLER: Final[PublisherClassLabeller | None] = None
+# The class of a document with no ``publisher_class`` labelling, and the class the registry
+# gives a domain it does not list: one bucket, the vocabulary's own value (M1-369). A
+# reserved-bucket document is never labelled (there is no stored document to label).
+UNLABELLED: Final = UNLABELLED_CLASS
+# The label set and vocabulary version the report reads, carried in report.json's parameters.
+# Pinned to version 1 so a later vocabulary cannot silently mix with this one in one report.
+PUBLISHER_CLASS_LABEL_SET_VERSION: Final = 1
+PUBLISHER_CLASS_LABELLER: Final = f"{PUBLISHER_CLASS_SET}/v{PUBLISHER_CLASS_LABEL_SET_VERSION}"
 
 # How a record's load-bearing facts relate to the question background (M1-362, D55): `all`
 # when it has at least one and every one cites only the background, `some` when at least one
@@ -373,6 +381,9 @@ class SuppliedSource:
     provider: str
     publisher_class: str
     cited: bool
+    # The registry that classified the document (its labelling's labeller string, M1-369), or
+    # ``None`` when the document has no labelling. Our own text, never a provider's.
+    publisher_class_registry: str | None = None
 
 
 @dataclass(frozen=True)
@@ -804,6 +815,11 @@ def _require_source_facts(item: SourceFacts) -> None:
             raise ReportError("a supplied source's publisher class is not a non-blank string")
         if source.provider in RESERVED_PROVIDER_BUCKETS and source.publisher_class != UNLABELLED:
             raise ReportError("an unattributed source carries a publisher class")
+        registry = source.publisher_class_registry
+        if registry is not None and (type(registry) is not str or not registry.strip()):
+            raise ReportError("a supplied source's publisher-class registry is not a string")
+        if source.provider in RESERVED_PROVIDER_BUCKETS and registry is not None:
+            raise ReportError("an unattributed source names a publisher-class registry")
         if type(source.cited) is not bool:
             raise ReportError("a supplied source's cited flag is not a boolean")
 
@@ -890,6 +906,13 @@ def sources_block(rows: Sequence[AttributionRow], sources: Sequence[SourceFacts]
             "distinct_by": DISTINCT_BY,
             "sample_unit": SAMPLE_UNIT,
             "publisher_class_labeller": PUBLISHER_CLASS_LABELLER,
+            "publisher_class_registries": sorted(
+                {
+                    source.publisher_class_registry
+                    for source in entries
+                    if source.publisher_class_registry is not None
+                }
+            ),
             "unlabelled_class": UNLABELLED,
             "reserved_provider_buckets": list(RESERVED_PROVIDER_BUCKETS),
             "background_only_rule": BACKGROUND_ONLY_RULE,
@@ -1063,6 +1086,7 @@ def source_row(item: SourceFacts) -> dict[str, Any]:
                 "content_sha256": source.content_sha256,
                 "provider": source.provider,
                 "publisher_class": source.publisher_class,
+                "publisher_class_registry": source.publisher_class_registry,
                 "cited": source.cited,
             }
             for source in item.supplied
@@ -1100,7 +1124,7 @@ def _wrap(call: Callable[[], Any], what: str) -> Any:
     """Run a collaborator's verified read, re-raising its own sanitized error as ours."""
     try:
         return call()
-    except (ForecastRecordError, LifecycleError, StoreError, LedgerQueryError) as exc:
+    except (ForecastRecordError, LifecycleError, StoreError, LedgerQueryError, LabelError) as exc:
         raise ReportError(f"{what}: {exc}") from None
 
 
@@ -1245,18 +1269,27 @@ def _category_order(category: tuple[int, str | None]) -> tuple[int, str]:
     return (category[0], "" if category[1] is None else category[1])
 
 
-def _publisher_class(document: ResearchDocument) -> str:
-    """The class of a stored, hash-matched document: the labeller's, else ``unlabelled``.
+def _publisher_class(connection: sqlite3.Connection, document_id: str) -> tuple[str, str | None]:
+    """A stored, hash-matched document's class and the registry that gave it (M1-369).
 
-    The seam M1-369 fills. A labeller's answer is refused unless it is a non-blank string,
-    so a class row is never keyed on something the report cannot render.
+    Read through :func:`labels.read_document_labels`, the verified reader: the latest
+    ``publisher_class`` labelling at vocabulary version 1, whose value the reader has already
+    checked against the vocabulary. No labelling is ``unlabelled`` with no registry -- a
+    document the back-fill has not reached yet, in the same bucket as a domain the registry
+    does not list.
     """
-    if _LABELLER is None:
-        return UNLABELLED
-    label = _LABELLER(document)
-    if type(label) is not str or not label.strip():
-        raise ReportError("a publisher-class labeller returned a non-blank-string class")
-    return label
+    labelling = _wrap(
+        lambda: read_document_labels(
+            connection,
+            document_id,
+            PUBLISHER_CLASS_SET,
+            label_set_version=PUBLISHER_CLASS_LABEL_SET_VERSION,
+        ),
+        "a document label",
+    )
+    if labelling is None:
+        return UNLABELLED, None
+    return labelling.as_dict()[PUBLISHER_CLASS_KEY], labelling.labeller.program_version
 
 
 def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceFacts:
@@ -1292,14 +1325,16 @@ def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceF
         if digest is None:
             raise ReportError("a supplied source's recorded content hash is not a sha256 digest")
         found = None if source.document_id is None else stored.get(source.document_id)
-        if found is None:
+        registry: str | None = None
+        if found is None or source.document_id is None:
             provider, publisher_class = UNSTORED, UNLABELLED
         elif found.document.content_sha256 != digest:
             provider, publisher_class = HASH_MISMATCH, UNLABELLED
         else:
             if found.provider not in _RETRIEVAL_PROVIDERS:
                 raise ReportError("a stored research run names an unrecognized provider")
-            provider, publisher_class = found.provider, _publisher_class(found.document)
+            provider = found.provider
+            publisher_class, registry = _publisher_class(connection, source.document_id)
         supplied.append(
             SuppliedSource(
                 source_id=source.source_id,
@@ -1307,6 +1342,7 @@ def read_source_facts(connection: sqlite3.Connection, record_id: str) -> SourceF
                 provider=provider,
                 publisher_class=publisher_class,
                 cited=use.cited,
+                publisher_class_registry=registry,
             )
         )
     facts_claims = sum(1 for claim in claims if claim.section == "load_bearing_fact")
