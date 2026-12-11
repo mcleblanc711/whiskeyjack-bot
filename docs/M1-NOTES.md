@@ -19554,3 +19554,208 @@ registry's own entries, never from random text.
 - **The registry replays** from its YAML form.
 - **`missing_source_domains` equals its pre-M1-369 body**, copied verbatim as an oracle, over
   near-miss hosts. A second guard shows the oracle reaches both verdicts.
+
+## M1-378 — the arm-spec number-spelling property respells only the one value it means to
+
+**What shipped.** In `tests/property/test_arm_spec_properties.py`,
+`test_the_hash_ignores_key_order_whitespace_and_number_spelling` now respells
+`inclusion_probability` by swapping that value for a unique slot in the reordered structure,
+serializing it, and replacing the slot's one token with the respelled number. Nothing else in the
+text can change.
+
+The first version ran a whole-text `str.replace(json.dumps(value), ...)`. On the draw
+`inclusion_probability = 0.8` with `prompt.version = "0.0.80"`, it also rewrote the version to
+`"0.0.800"`. The two files then differed in a real field, and the hashes rightly differed: a
+collision in the test, not a bug in the arm spec.
+
+No production code changed.
+
+**Why now.** It was found on 2026-12-02 on the M1-374 hotfix branch, and parked behind M1-373.
+On 2026-12-11 it failed M1-373's CI after M1-373's master sync: `test_the_hash_ignores_key_order_
+whitespace_and_number_spelling` failed with two different hashes. M1-373 moves the transform to
+the front of `specs()`, which changes what Hypothesis draws and made the collision reachable in a
+random run. Re-running CI would have hidden a defect the reorder had made more likely, so this
+item went first, on its own branch.
+
+### Decision — a slot in the parsed structure, not a replace anchored on the key
+
+The AC allows either, and both would work: `json.dumps` writes the key separator as `": "` at
+every `indent` the test draws, so an anchored replace would be stable too. *(The first version of
+this note said otherwise; round 1 corrected it.)* The slot was chosen because it does not depend
+on the serializer's spacing at all, and it states the intent directly: this one value, nothing
+else. The slot is a NUL-delimited string that no drawn field can contain, because labels, paths and versions
+are drawn from ASCII regexes. The test asserts that it appears exactly once, rather than trusting
+that. It also asserts that the respelled text still parses to the same value, so the respelling
+cannot silently change the number.
+
+### Decision — the collision draw is pinned with `@example`
+
+AC2. The example is a minimal valid spec with `version: "0.0.80"` and
+`inclusion_probability: 0.8`. It **fails on the old test body** (reproduced: the two hashes
+differed) and passes on the new one. Because it runs on every invocation, the AC3 mutation check
+is deterministic, not a matter of the random draws.
+
+### Deviation — none
+
+### Rejected — re-running M1-373's CI
+
+The failure was real and known, and M1-373's reorder is what made it likely. A green re-run would
+have merged a branch that makes an existing flake more frequent.
+
+### Deferred (do not read the absence as an omission)
+
+- None. M1-373 merges after this one, with its master sync bringing this fix.
+
+### Standing risk — not verifiable offline
+
+None. The input is synthetic and the check is deterministic for the pinned example.
+
+### Mutation check (AC3)
+
+The unmutated test passes. Each of these mutants of `load_arm_spec` fails it:
+- **hash the raw file bytes** instead of the canonical form;
+- **normalize key order and whitespace but keep each number's spelling**: a sha256 over
+  `json.dumps(json.loads(raw, parse_float=str), sort_keys=True)`. This mutant is exactly "stops
+  normalizing number spelling", and the pinned example kills it on every run.
+
+The whole file then passed three times under the `dev` profile.
+
+### Review
+
+Round 1 **APPROVE** on `dd72f3b`, no blockers. The first candidate was refused by the runner for
+a trailing space after the commit line (the chore branch fixes that) and consumed no round; it
+was also an APPROVE with no findings. The accepted round's one note, that the anchored-replace
+rationale overstated a spacing risk, was taken above before the merge.
+
+## M1-373 — the arm-spec reach test: why the draw was skewed, and a deterministic floor and ceiling
+
+**What shipped.** In `tests/property/test_arm_spec_properties.py`:
+- `specs()` draws its transform **first**, before every other field. The dict it returns keeps
+  the same key order.
+- `test_the_strategy_reaches_every_transform_kind` is derandomized (`derandomize=True,
+  database=None`). It asserts that every kind is drawn at least `REACH_FLOOR = 30` and at most
+  `REACH_CEILING = 333` times in 1,000 draws. Uniform is 111.
+
+No production code changed.
+
+### Why the draw was skewed (AC1), established by execution on Hypothesis 6.161.5
+
+1. **It is the position of the draw, not the kind.** Inside `specs()` the first element of
+   `KINDS` took about 50% of 1,500 draws (5 seeds × 300). With `KINDS` reversed, the new first
+   element, `collapse_syndication`, took 50.1% and `identity` fell to 4.9%.
+2. **It is not a filter.** `specs()` has none.
+3. **It is not the early small-example phase.** `identity`'s share was 0.49–0.52 in every
+   50-call window of 10 × 300 calls, early and late alike.
+4. **It is not `sampled_from` itself.** `sampled_from(KINDS)` alone is uniform, and so is a
+   kind drawn first in a composite followed by unrelated draws (9.7–12.2% each).
+5. **Every draw after the kind is at its simplest too.** Among `identity` draws, `samples`
+   (drawn after the transform) was its minimum, 1, in 663 of 757 cases. For the other kinds it
+   was 107 of 743. Fields drawn *before* the transform showed no such difference.
+6. **The mechanism, in Hypothesis's source.** `engine.generate_mutations_from` follows each
+   generated example with up to five mutated replays, which copy one span over another span
+   with the same label. A copy shifts every later choice in the sequence. When a replayed
+   choice no longer fits the draw that reads it, `ConjectureData` fills the draw with
+   **index 0**. `data.py`: "Fill in any misalignments with index 0 choices". In `specs()`, the
+   kind came after variable-length strings and lists (labels, a 64-character regex, the
+   selection lists), so it misaligned often and came out as `KINDS[0]`. So did everything
+   after it.
+
+A second, smaller effect shows when `transforms()` is drawn alone. The three kinds with no
+parameters (`identity`, `no_research`, `mask_publisher`) are each drawn exactly once per run,
+0.3% each. One draw exhausts their branch of Hypothesis's data tree. Inside `specs()` there are
+always further draws after the kind, so this does not apply.
+
+### Measured with the fix
+
+- **Random seeds, 300 draws:** 10 seeds × 300 gave every kind 9.2–12.6% in aggregate. Within
+  one run the spread is wide. Across 30 seeds the smallest per-kind count was 7–20 and the
+  largest 45–79. Mutated replays keep an example's kind, so kinds arrive in clusters, and the
+  effective sample of one run is far below its draw count.
+- **Random seeds, 1,000 draws:** across 30 seeds the smallest per-kind count was 53–93 and the
+  largest 126–193.
+- **The derandomized reach test, 1,000 draws:** `collapse_syndication 109, drop_cluster 120,
+  drop_provider 124, drop_publisher_class 165, identity 87, mask_publisher 85, no_research 99,
+  random_subset 124, shuffle_order 87`.
+- **The old strategy under the same test:** `identity` took 520 of 1,000. Every other kind had
+  47–100.
+
+### Decision — 1,000 draws, with bounds that held across all 30 measured seeds, not just the fixed one
+
+The AC asks for a derandomized test, and it is derandomized. But a derandomized draw here is
+**not** stable across contexts:
+- In the first 20-run check of a 300-draw version, run 1 drew `identity` 8 times where every
+  other run drew 41.
+- M1-615 recorded the same thing: a derandomized reach test drew differently solo and in the
+  full suite.
+
+Hypothesis mixes "local constants" from every loaded local module into its draws
+(`providers._get_local_constants`), so process state reaches the stream. Clearing
+`.hypothesis/constants` did not reproduce the difference solo, so the exact trigger is not
+pinned. The fixed seed is therefore treated as a convenience, not a guarantee.
+
+At 300 draws, 6 of 30 random seeds fell below the AC's suggested floor of 10. At 1,000 draws,
+every seed's smallest count was at least 53. So:
+- **The floor is 30,** below the lowest of the 30 seeds.
+- **The ceiling is 333,** a third of the draws, above the highest of the 30 seeds (193).
+- **The cost is 17 s** for this test, against 5 s at 300.
+
+This is the AC's "stated measured bound".
+
+### Decision — a ceiling as well as a floor
+
+The AC asks for a per-kind minimum. With only a minimum, the reach test **passes on the
+original defect**: drawn last, every kind but `KINDS[0]` still cleared any floor that the fixed
+strategy also clears. The ceiling is what fails on it, at 520 against 333.
+
+### Decision — the transform is drawn first, and the dict's key order is unchanged
+
+This is the AC's first suggestion. The other fields can still misalign behind it, but no
+property in the file asserts reach over them. The dict keeps its key order because M1-378's
+respelling test works on the JSON text.
+
+### Deviation — none
+
+### Rejected — reordering `KINDS` so a shrink target is not first
+
+Whatever is first takes the misaligned draws. Reordering moves the skew; it does not remove it.
+
+### Rejected — more draws instead of a better strategy
+
+More draws do not dilute the skew. `KINDS[0]`'s share was about 50% in every 50-call window of
+a run (point 3 above), and at 1,000 draws the old strategy still gave it 520. The extra draws in
+this item are for the bounds' margin, not a substitute for drawing the kind first.
+
+### Deferred (do not read the absence as an omission)
+
+- M1-378, the respelling collision in the same file, is its own branch, after this one merges.
+
+### Standing risk — not verifiable offline
+
+The mechanism is Hypothesis-internal and version-specific (6.161.5, `uv.lock`). A future
+version could change how misaligned draws are filled. The reach test would then see it, through
+the floor or the ceiling.
+
+### Mutation check (AC4)
+
+The unmutated reach test passes. Each of the following fails it:
+- **Removing the last kind** from `transforms()`'s `sampled_from`. One kind gets 0, below the
+  floor.
+- **Weighting `mask_publisher` to about 1%.** It is redrawn as `identity` 99 times in 100, so
+  `mask_publisher` gets 3, below the floor.
+- **Drawing the transform last again**, the original defect. `KINDS[0]` gets 520, above the
+  ceiling.
+
+### Twenty non-derandomized runs (AC5)
+
+Every property in the file was run 20 times under the `dev` profile, against the final
+1,000-draw test (2026-12-11). Result: **20 of 20 runs exit 0, 10 passed each**, 39–44 s a run.
+The reach test is derandomized, so it adds no variance of its own across those runs. The 20 runs
+check that the other nine properties are unchanged by the strategy reorder.
+
+### Review
+
+Round 1 **APPROVE** on `5580995`, no blockers. Its one note was taken before the merge: the
+decision heading said the bounds hold "for every seed". They held across the 30 seeds measured,
+which is all the evidence shows. The reviewer also reproduced the M1-378 collision
+(`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
+branch. That is M1-378's, next, on its own branch.
