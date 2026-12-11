@@ -18948,5 +18948,13 @@ leakage guard refuses anyway.
   - The Sol body's `max_price` is now `{"prompt": 5, "completion": 30}`. The default test case
     config runs on Sol.
   - "Astra reserves at least five times Sol" is renamed "at least five thirds", and asserts
-    `3 * astra >= 5 * sol - 15`. Measured: Astra 356,160 µUSD, Sol 208,075. The two bodies are
-    the same length now, so the only slack is rounding each side up to a whole microdollar.
+    `3 * astra >= 5 * sol - 15`. Measured: Astra 356,160 µUSD, Sol 208,075. The slack is the
+    rounding of each side up to a whole microdollar. Astra's body is one byte longer
+    (`"prompt":10` against `"prompt":5`; 1,520 bytes against 1,519). That byte adds 10 µUSD to
+    Astra's side only, so it cannot make the bound fail. *(Corrected after round 1, which
+    caught the first version's "the same length".)*
+
+### Review
+
+Round 1 **APPROVE** on `d0cb89e`, no blockers. Its one non-blocking note, the byte-length
+claim, was corrected in the test comment and above before the merge.

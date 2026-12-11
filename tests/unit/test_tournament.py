@@ -857,9 +857,9 @@ def test_astra_reserves_at_least_five_thirds_of_what_sol_does_for_the_same_promp
     assert [body["model"] for body in sent] == ["openai/gpt-5.6-sol", "openai/gpt-6-astra"]
     assert sol > 60_000
     # At least, not exactly: each side is ceil()ed to a whole microdollar, so 3 * astra may
-    # fall short of 5 * sol by up to 3 microdollars per side. The two request bodies are the
-    # same length since M1-413 (`"prompt":10` against `"prompt":5`). The exact figure per model
-    # is pinned by test_every_priced_model_pins_its_id_and_price_and_reserves_from_them.
+    # fall short of 5 * sol by up to 3 microdollars per side. Astra's body is a byte longer
+    # (`"prompt":10` against `"prompt":5`), which only adds to its side. The exact figure per
+    # model is pinned by test_every_priced_model_pins_its_id_and_price_and_reserves_from_them.
     assert 3 * astra >= 5 * sol - 15
 
 
