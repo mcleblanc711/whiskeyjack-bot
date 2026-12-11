@@ -18862,3 +18862,128 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
 - the merge commit;
 - the re-enabled activation (owner decision 2026-12-05: **$40**);
 - the first poll's `model_name`.
+
+## M1-373 — the arm-spec reach test: why the draw was skewed, and a deterministic floor and ceiling
+
+**What shipped.** In `tests/property/test_arm_spec_properties.py`:
+- `specs()` draws its transform **first**, before every other field. The dict it returns keeps
+  the same key order.
+- `test_the_strategy_reaches_every_transform_kind` is derandomized (`derandomize=True,
+  database=None`). It asserts that every kind is drawn at least `REACH_FLOOR = 30` and at most
+  `REACH_CEILING = 333` times in 1,000 draws. Uniform is 111.
+
+No production code changed.
+
+### Why the draw was skewed (AC1), established by execution on Hypothesis 6.161.5
+
+1. **It is the position of the draw, not the kind.** Inside `specs()` the first element of
+   `KINDS` took about 50% of 1,500 draws (5 seeds × 300). With `KINDS` reversed, the new first
+   element, `collapse_syndication`, took 50.1% and `identity` fell to 4.9%.
+2. **It is not a filter.** `specs()` has none.
+3. **It is not the early small-example phase.** `identity`'s share was 0.49–0.52 in every
+   50-call window of 10 × 300 calls, early and late alike.
+4. **It is not `sampled_from` itself.** `sampled_from(KINDS)` alone is uniform, and so is a
+   kind drawn first in a composite followed by unrelated draws (9.7–12.2% each).
+5. **Every draw after the kind is at its simplest too.** Among `identity` draws, `samples`
+   (drawn after the transform) was its minimum, 1, in 663 of 757 cases. For the other kinds it
+   was 107 of 743. Fields drawn *before* the transform showed no such difference.
+6. **The mechanism, in Hypothesis's source.** `engine.generate_mutations_from` follows each
+   generated example with up to five mutated replays, which copy one span over another span
+   with the same label. A copy shifts every later choice in the sequence. When a replayed
+   choice no longer fits the draw that reads it, `ConjectureData` fills the draw with
+   **index 0**. `data.py`: "Fill in any misalignments with index 0 choices". In `specs()`, the
+   kind came after variable-length strings and lists (labels, a 64-character regex, the
+   selection lists), so it misaligned often and came out as `KINDS[0]`. So did everything
+   after it.
+
+A second, smaller effect shows when `transforms()` is drawn alone. The three kinds with no
+parameters (`identity`, `no_research`, `mask_publisher`) are each drawn exactly once per run,
+0.3% each. One draw exhausts their branch of Hypothesis's data tree. Inside `specs()` there are
+always further draws after the kind, so this does not apply.
+
+### Measured with the fix
+
+- **Random seeds, 300 draws:** 10 seeds × 300 gave every kind 9.2–12.6% in aggregate. Within
+  one run the spread is wide. Across 30 seeds the smallest per-kind count was 7–20 and the
+  largest 45–79. Mutated replays keep an example's kind, so kinds arrive in clusters, and the
+  effective sample of one run is far below its draw count.
+- **Random seeds, 1,000 draws:** across 30 seeds the smallest per-kind count was 53–93 and the
+  largest 126–193.
+- **The derandomized reach test, 1,000 draws:** `collapse_syndication 109, drop_cluster 120,
+  drop_provider 124, drop_publisher_class 165, identity 87, mask_publisher 85, no_research 99,
+  random_subset 124, shuffle_order 87`.
+- **The old strategy under the same test:** `identity` took 520 of 1,000. Every other kind had
+  47–100.
+
+### Decision — 1,000 draws, with bounds that hold for every seed, not just the fixed one
+
+The AC asks for a derandomized test, and it is derandomized. But a derandomized draw here is
+**not** stable across contexts:
+- In the first 20-run check of a 300-draw version, run 1 drew `identity` 8 times where every
+  other run drew 41.
+- M1-615 recorded the same thing: a derandomized reach test drew differently solo and in the
+  full suite.
+
+Hypothesis mixes "local constants" from every loaded local module into its draws
+(`providers._get_local_constants`), so process state reaches the stream. Clearing
+`.hypothesis/constants` did not reproduce the difference solo, so the exact trigger is not
+pinned. The fixed seed is therefore treated as a convenience, not a guarantee.
+
+At 300 draws, 6 of 30 random seeds fell below the AC's suggested floor of 10. At 1,000 draws,
+every seed's smallest count was at least 53. So:
+- **The floor is 30,** below the lowest of the 30 seeds.
+- **The ceiling is 333,** a third of the draws, above the highest of the 30 seeds (193).
+- **The cost is 17 s** for this test, against 5 s at 300.
+
+This is the AC's "stated measured bound".
+
+### Decision — a ceiling as well as a floor
+
+The AC asks for a per-kind minimum. With only a minimum, the reach test **passes on the
+original defect**: drawn last, every kind but `KINDS[0]` still cleared any floor that the fixed
+strategy also clears. The ceiling is what fails on it, at 520 against 333.
+
+### Decision — the transform is drawn first, and the dict's key order is unchanged
+
+This is the AC's first suggestion. The other fields can still misalign behind it, but no
+property in the file asserts reach over them. The dict keeps its key order because M1-378's
+respelling test works on the JSON text.
+
+### Deviation — none
+
+### Rejected — reordering `KINDS` so a shrink target is not first
+
+Whatever is first takes the misaligned draws. Reordering moves the skew; it does not remove it.
+
+### Rejected — more draws instead of a better strategy
+
+More draws do not dilute the skew. `KINDS[0]`'s share was about 50% in every 50-call window of
+a run (point 3 above), and at 1,000 draws the old strategy still gave it 520. The extra draws in
+this item are for the bounds' margin, not a substitute for drawing the kind first.
+
+### Deferred (do not read the absence as an omission)
+
+- M1-378, the respelling collision in the same file, is its own branch, after this one merges.
+
+### Standing risk — not verifiable offline
+
+The mechanism is Hypothesis-internal and version-specific (6.161.5, `uv.lock`). A future
+version could change how misaligned draws are filled. The reach test would then see it, through
+the floor or the ceiling.
+
+### Mutation check (AC4)
+
+The unmutated reach test passes. Each of the following fails it:
+- **Removing the last kind** from `transforms()`'s `sampled_from`. One kind gets 0, below the
+  floor.
+- **Weighting `mask_publisher` to about 1%.** It is redrawn as `identity` 99 times in 100, so
+  `mask_publisher` gets 3, below the floor.
+- **Drawing the transform last again**, the original defect. `KINDS[0]` gets 520, above the
+  ceiling.
+
+### Twenty non-derandomized runs (AC5)
+
+Every property in the file was run 20 times under the `dev` profile, against the final
+1,000-draw test (2026-12-11). Result: **20 of 20 runs exit 0, 10 passed each**, 39–44 s a run.
+The reach test is derandomized, so it adds no variance of its own across those runs. The 20 runs
+check that the other nine properties are unchanged by the strategy reorder.
