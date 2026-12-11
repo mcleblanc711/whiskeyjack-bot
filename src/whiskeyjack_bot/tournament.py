@@ -8,7 +8,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
@@ -112,16 +112,37 @@ MAX_TRANSIENT_ATTEMPTS: Final = 3
 
 @contextmanager
 def worker_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
+    """Hold the one-worker lock for the block; refuse a second holder.
+
+    Contention is :class:`TournamentError` ("a tournament worker is already running"). Any
+    other ``OSError`` -- creating the directory, opening the file, taking or releasing the
+    lock -- is :class:`StorageFailure` (M1-377), raised ``from None`` so the OS's own text is
+    not chained; the path is rendered, as every configured path is (M1-401). An unlock
+    failure is reported only when the block itself succeeded: closing the file releases the
+    lock regardless, and an error the block raised is the one the caller needs.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = path.open("a")
+    except OSError:
+        raise StorageFailure(f"cannot open the tournament worker lock at {path}") from None
+    with stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise TournamentError("a tournament worker is already running") from None
+        except OSError:
+            raise StorageFailure(f"cannot take the tournament worker lock at {path}") from None
         try:
             yield
-        finally:
+        except BaseException:
+            with suppress(OSError):
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            raise
+        try:
             fcntl.flock(stream, fcntl.LOCK_UN)
+        except OSError:
+            raise StorageFailure(f"cannot release the tournament worker lock at {path}") from None
 
 
 def _confirmed(conn: sqlite3.Connection, record_id: str) -> bool:

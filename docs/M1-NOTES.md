@@ -18862,3 +18862,78 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
 - the merge commit;
 - the re-enabled activation (owner decision 2026-12-05: **$40**);
 - the first poll's `model_name`.
+
+## M1-377 — `worker_lock` turns every ordinary lock-file failure into `StorageFailure`
+
+**What shipped.** `tournament.py:worker_lock` now refuses every `OSError` other than contention
+as `StorageFailure` (a `TournamentError`), raised `from None`:
+- creating the lock directory or opening the lock file: "cannot open the tournament worker lock
+  at <path>";
+- taking the lock: "cannot take ...";
+- releasing it after a block that succeeded: "cannot release ...".
+
+Contention keeps its exact refusal, `TournamentError("a tournament worker is already running")`,
+and is still not a `StorageFailure`. The three public callers, `run_once`, `reconcile_restored`
+and `acknowledge_comment_absence`, inherit the change; none of them needed editing.
+
+**Reproduced before the fix (2026-12-11):** each simulated failure escaped all three callers as
+a raw `OSError` (eleven of the new tests failed; the contention test passed).
+
+### Decision — the path is rendered
+
+The AC permits it, and the M1-401 carve-out asks for it: a lock failure without its path cannot
+be fixed. The OS's own text (`strerror`) is never rendered or chained; the tests plant a marker
+there and assert it reaches neither the message nor the formatted traceback.
+
+### Decision — `BlockingIOError` is caught first
+
+`BlockingIOError` is an `OSError`. The order is what keeps contention a plain `TournamentError`;
+a mutant that swaps the two `except` clauses fails the contention test.
+
+### Decision — an unlock failure is reported only when the block succeeded
+
+The row's AC names mkdir, open and flock. Release is a `flock` call too, so by the stricter
+reading it is covered: after a successful block, a failed release is `StorageFailure`, not a raw
+`OSError`. When the block itself raised, the release error is suppressed, because:
+- closing the file (the `with` around the stream) releases a `flock` lock regardless; and
+- the block's error is the one the caller needs. Replacing a `StorageFailure` about the ledger
+  with one about the lock file would hide the real stop reason.
+
+`test_an_unlock_failure_never_replaces_the_bodys_own_error` checks both halves, including that a
+second holder takes the lock at once after the close.
+
+### Deviation — none
+
+### Rejected — dropping the explicit `LOCK_UN` and relying on the close
+
+It would remove the release-failure case entirely. It would also make the release depend on no
+other descriptor sharing the open file description, which a future `os.fork` would break.
+
+### Rejected — one broad `except OSError` around the whole function
+
+It would catch the block's own `OSError`s too and relabel them as lock failures.
+
+### Deferred (do not read the absence as an omission)
+
+- How the CLI renders a `StorageFailure` is unchanged; it already prints a `TournamentError`'s
+  message.
+
+### Standing risk — not verifiable offline
+
+The failures are simulated by monkeypatching `Path.mkdir`, `Path.open` and `fcntl.flock`, scoped
+to the lock path or the lock call. Each simulates a reachable condition (an unwritable or
+missing directory, a permission change, an I/O or `ENOLCK` error), which is what CLAUDE.md
+permits a monkeypatch to do.
+
+### Tests and mutation
+
+`tests/unit/test_tournament.py`:
+- `test_a_lock_file_failure_reaches_every_caller_as_storage_failure`: mkdir, open and flock, each
+  through `run_once`, `reconcile_restored` and `acknowledge_comment_absence` (nine cases).
+- `test_contention_keeps_its_refusal_and_is_not_a_storage_failure`.
+- `test_an_unlock_failure_after_a_completed_body_is_storage_failure`.
+- `test_an_unlock_failure_never_replaces_the_bodys_own_error`.
+
+Mutation, with `PYTHONDONTWRITEBYTECODE=1` and `__pycache__` cleared: **8 mutants, 8 killed.**
+They narrowed each of the three `except OSError` clauses, dropped the suppression on the error
+path, dropped `from None` on two raises, and swapped the contention and `OSError` clauses.
