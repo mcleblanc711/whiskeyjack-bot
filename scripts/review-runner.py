@@ -41,9 +41,12 @@ def _prose(answer):
 def validate(answer, events, diagnostics, head, request):
     """Process success is necessary but never sufficient for a completed review."""
     lines = answer.strip().splitlines()
-    if not lines or lines[0] != f"Reviewed commit: {head}":
+    # Trailing whitespace is not part of either claim. A reviewer that ends the line with a
+    # space (markdown authors do) said the same thing, and refusing it cost a whole attempt
+    # (M5-805 r1). The commit and the verdict word themselves stay exact.
+    if not lines or lines[0].rstrip() != f"Reviewed commit: {head}":
         raise ValueError("missing or mismatched reviewed commit")
-    if not re.search(r"^Verdict: (APPROVE|CHANGES REQUESTED)$", answer, re.M):
+    if not re.search(r"^Verdict: (APPROVE|CHANGES REQUESTED)[ \t\r]*$", answer, re.M):
         raise ValueError("missing explicit verdict")
     if REFUSAL.search(_prose(answer)):
         raise ValueError("reviewer reports unavailable context")

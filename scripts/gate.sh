@@ -10,7 +10,8 @@
 # the request runs all four and reports every one, because a reviewer wants the whole
 # picture in one pass; this stops at the first, because you are about to fix it anyway.
 #
-# Ordering is measured, not guessed: ruff 0.5s, ruff format 0.1s, mypy 1.0s, pytest ~85s.
+# Ordering is measured, not guessed: ruff 0.5s, ruff format 0.1s, mypy 1.0s, pytest ~19.5 min
+# (1,174 s on 2026-12-11; it was ~85 s when this was first written).
 # Running pytest first meant a formatting slip cost the whole suite before you heard about
 # it -- eight minutes of it, before the temp root moved to tmpfs.
 set -euo pipefail

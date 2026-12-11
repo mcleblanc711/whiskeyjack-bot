@@ -38,7 +38,23 @@ def test_valid_review(verdict):
 @pytest.mark.parametrize(
     "answer",
     [
+        f"Reviewed commit: {HEAD}  \nVerdict: APPROVE\n",
+        f"Reviewed commit: {HEAD}\t\nVerdict: CHANGES REQUESTED \n",
+        f"Reviewed commit: {HEAD} \r\nVerdict: APPROVE\t\r\n",
+    ],
+    ids=["spaces", "tab-and-space", "crlf"],
+)
+def test_trailing_whitespace_is_not_part_of_either_claim(answer):
+    runner.validate(answer, events(), "", HEAD, REQUEST)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
         "",
+        f"Reviewed commit: {HEAD}x\nVerdict: APPROVE",
+        f"Reviewed commit: {HEAD} \nVerdict: APPROVED",
+        f"Reviewed commit: {HEAD} \nVerdict: APPROVE but see below",
         "Please paste the request here. I haven't reviewed the code.",
         f"Reviewed commit: {'b' * 40}\nVerdict: APPROVE",
         f"Reviewed commit: {HEAD}\nNo blockers",
