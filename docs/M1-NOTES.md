@@ -18943,3 +18943,10 @@ leakage guard refuses anyway.
   - The Launch literal with `max_price` moved.
   - "Astra reserves at least 5/3 of Sol", which replaces "at least 5x". The bound follows from
     10/50 against 5/30, and it is written as a bound, not a ratio.
+- `test_tournament.py`, the two end-to-end tests through `PricedClient`. The first draft missed
+  them; the full gate caught them before the review.
+  - The Sol body's `max_price` is now `{"prompt": 5, "completion": 30}`. The default test case
+    config runs on Sol.
+  - "Astra reserves at least five times Sol" is renamed "at least five thirds", and asserts
+    `3 * astra >= 5 * sol - 15`. Measured: Astra 356,160 µUSD, Sol 208,075. The two bodies are
+    the same length now, so the only slack is rounding each side up to a whole microdollar.
