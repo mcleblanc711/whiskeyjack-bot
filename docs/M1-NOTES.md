@@ -18874,9 +18874,11 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
   one class. `research/publishers.py` is its loader and `publisher_class(url, registry)`.
 - `research/quality.py:matches_source_domain` is the match rule, factored out of
   `missing_source_domains`.
-- `research/document_labels.py` writes both sets. The worker calls it once per question, after
-  the question's phases and checkpoints (`tournament._label_poll_documents`), and so does the
-  back-fill command `label-documents`. (Round 1 moved it out of retrieval: see *Review round 1*.)
+- `research/document_labels.py` writes both sets. `label_checkpointed_runs` runs once per
+  question, after the attempt and its checkpoints, from both drivers: the worker
+  (`tournament.run_once`) and the standalone `run` command (`pipeline_live.run_live`). The
+  back-fill command `label-documents` writes the same labels. Round 1 moved labelling out of
+  retrieval and round 2 added the `run` driver: see *Review round 1* and *Review round 2*.
 - `report.py` reads `publisher_class` labels for the M5-807 sources block.
   `REPORT_SCHEMA_VERSION` goes from 2 to 3.
 
@@ -19075,7 +19077,8 @@ labeller's `except Exception` could not catch it. Reproduced: a 10 ms phase arou
 fails the question before `research_checkpoint` is written, so a retry can buy the evidence
 again. Fix:
 - The hooks in `orchestrate._record` and `lens.run_lens` are reverted; both files equal master.
-- `tournament._label_poll_documents` runs once per question, after its phases, lens and shadow.
+- `tournament.run_once` labels once per question, after its phases, lens and shadow (since
+  round 2, through `document_labels.label_checkpointed_runs`).
   It names the runs from this poll's `research_checkpoint` and `local_lens_checkpoint`, the same
   rule the lens uses.
 - `label_run_documents` arms its own deadline (`LABEL_TIMEOUT_SECONDS`, 30 s) and catches it.
@@ -19123,6 +19126,49 @@ counts questions whose forecast records disagree on the named domains.
 Catching `_PhaseExpired` beside `Exception` is near-equivalent. `phase_timeout` already turns
 the expiry into `TournamentError` at its boundary. The explicit catch covers the instant between
 the block's end and the timer's cancellation.
+
+### Review round 2 (CHANGES REQUESTED on `654f772`), and what changed
+
+Round 2 closed B2, B3 and B4. It kept B1 open on a narrower point and found two regressions
+introduced by round 1's fixes. Each of the three was reproduced by a test that failed first.
+
+**1. A deadline at a transaction edge left the worker's connection inside a transaction.**
+`lifecycle.transaction` runs `BEGIN IMMEDIATE` before its `try` and `COMMIT` after it. The
+labeller's own alarm landing just after BEGIN, or just before COMMIT, left the transaction
+open, and the worker's next write (its heartbeat) rode in it and was lost.
+- Reproduced by raising what the signal handler raises at those two points. The BEGIN case
+  failed. The COMMIT case at first passed: it simulated the alarm *after* COMMIT, when nothing
+  is open. Corrected to *before* COMMIT.
+- Fix: `label_run_documents` refuses to start inside a caller's transaction. After any failure
+  it rolls back a transaction it opened. Its timer is already disarmed by then
+  (`phase_timeout`'s `finally`), so the rollback cannot be cut short.
+- The fix is local to the labeller, not to `lifecycle.transaction`. The labeller is the only
+  timed caller this branch adds at that point of the poll. Moving `BEGIN` inside the `try` is a
+  change to every caller in the project, which is not this item's.
+
+**2. The standalone `run` command stopped labelling.** Round 1 moved labelling into
+`tournament.run_once`, which `run` never reaches.
+- Reproduced: `test_a_live_run_labels_every_document_its_research_stored` failed.
+- Fix: the per-question labeller is now `document_labels.label_checkpointed_runs`, and both
+  drivers call it after each attempt, outside every wall-clock phase. It cannot live in
+  `pipeline_live._attempt_question`, because `run_once` runs that inside its 480 s phase.
+
+**3. A registry version past 18 digits was refused by the reader.** The schema takes any
+positive integer, and round 1's provenance pattern capped it at 18 digits.
+- Reproduced with `registry_version: 1796990400000000000`.
+- Fix: the pattern takes any positive integer without a leading zero. Versions rank as (digit
+  count, digits), which is numeric order with no `int()` and so no conversion limit.
+
+**Mutation check of the round-2 fixes: 6 mutants, 6 killed.** The mutants:
+- drop the `run_live` call;
+- drop the rollback;
+- drop the in-transaction refusal;
+- rank versions as plain strings;
+- restore the 18-digit cap;
+- label every checkpoint of the question, not this attempt's.
+
+The last one survived the first run. It now fails
+`test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints`.
 
 ### Deviation — `forecasting_platform` is not in the backlog row's list (owner, 2026-12-04)
 

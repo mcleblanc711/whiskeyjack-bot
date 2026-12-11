@@ -1130,3 +1130,40 @@ def test_a_question_that_never_reached_the_model_reports_no_artifact() -> None:
             detail_code="no_evidence",
             artifact_outcome="written",
         )
+
+
+# --- M1-369 (review round 2, finding 2): the standalone `run` labels what it stored ------
+
+
+def test_a_live_run_labels_every_document_its_research_stored(
+    config: AppConfig, ledger: Any
+) -> None:
+    """Round 1 moved labelling out of retrieval into `tournament.run_once`, which the `run`
+    command never reaches, so a successful standalone run stored evidence with no labels."""
+    batch = live(ledger, config, limit=3)
+    assert batch.records_written == 3
+    stored = {row[0] for row in rows(ledger, "SELECT document_id FROM research_documents")}
+    assert stored
+    for label_set in ("publisher_class", "resolution_source_match"):
+        labelled = {
+            row[0]
+            for row in ledger.execute(
+                "SELECT DISTINCT document_id FROM document_labels WHERE label_set = ?",
+                (label_set,),
+            ).fetchall()
+        }
+        assert labelled == stored, label_set
+
+
+def test_a_labelling_failure_never_changes_a_live_run(
+    config: AppConfig, ledger: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import whiskeyjack_bot.research.document_labels as document_labels
+
+    def broken(path: Any) -> Any:
+        raise RuntimeError("zq7-registry-detail")
+
+    monkeypatch.setattr(document_labels, "load_registry", broken)
+    batch = live(ledger, config, limit=3)
+    assert batch.records_written == 3 and batch.failures == 0
+    assert rows(ledger, "SELECT 1 FROM document_labels") == []

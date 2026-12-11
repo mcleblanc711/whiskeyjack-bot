@@ -757,3 +757,122 @@ def test_label_run_documents_refuses_a_malformed_run_id_quietly(
         )
         is None
     )
+
+
+# ── review round 2 ────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("statement", ["BEGIN IMMEDIATE", "COMMIT"])
+def test_a_deadline_at_a_transaction_boundary_leaves_no_transaction_open(
+    conn: sqlite3.Connection,
+    registry_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    statement: str,
+) -> None:
+    """Round 2, finding 1. ``transaction`` runs BEGIN before its ``try`` and COMMIT after it, so
+    the deadline's signal landing just after BEGIN, or just before COMMIT (ordinary lock or I/O
+    latency), left the worker's connection inside a transaction, and the heartbeat written next
+    was lost with it. Simulated by raising what the signal handler raises at that point."""
+    import whiskeyjack_bot.lifecycle as lifecycle
+    from whiskeyjack_bot.timeouts import _PhaseExpired
+
+    _store(conn, "run-edge", 201, ["https://apnews.com/a"])
+    real = lifecycle._control
+
+    def late(connection: sqlite3.Connection, sql: str, **kwargs: Any) -> None:
+        # BEGIN: the signal lands as BEGIN returns, before the block's ``try``. COMMIT: it
+        # lands after the block's last write, before COMMIT runs, outside the ``try`` too.
+        if sql == statement == "COMMIT":
+            raise _PhaseExpired
+        real(connection, sql, **kwargs)
+        if sql == statement:
+            raise _PhaseExpired
+
+    monkeypatch.setattr(lifecycle, "_control", late)
+    assert (
+        document_labels.label_run_documents(
+            conn, ["run-edge"], _question(conn, "x"), registry_path=registry_path
+        )
+        is None
+    )
+    assert not conn.in_transaction
+    monkeypatch.undo()
+    # The connection is usable, and what the worker writes next is durable.
+    with document_labels.transaction(conn):
+        conn.execute("SELECT 1")
+    assert not conn.in_transaction
+
+
+def test_the_labeller_refuses_to_start_inside_a_caller_s_transaction(
+    conn: sqlite3.Connection, registry_path: Path
+) -> None:
+    """Its rollback-on-failure is only safe when the transaction is its own."""
+    ids = _store(conn, "run-held", 201, ["https://apnews.com/a"])
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        assert (
+            document_labels.label_run_documents(
+                conn, ["run-held"], _question(conn, "x"), registry_path=registry_path
+            )
+            is None
+        )
+        assert conn.in_transaction
+    finally:
+        conn.execute("ROLLBACK")
+    assert _labels(conn, ids[0], "publisher_class") is None
+
+
+def test_a_registry_version_past_eighteen_digits_is_read_back_and_ordered(
+    conn: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """Round 2, finding 3. The schema takes any positive integer, and a timestamp-shaped
+    version has 19 digits; the reader's pattern stopped at 18. Order stays numeric."""
+    from whiskeyjack_bot.report import _publisher_class
+
+    ids = _store(conn, "run-big", ORPHAN_QUESTION, ["https://apnews.com/a"])
+    small = load_registry(_registry_file(tmp_path, 9, {"apnews.com": "wire"}, "r9.yaml"))
+    big = load_registry(
+        _registry_file(tmp_path, 1796990400000000000, {"apnews.com": "official"}, "rbig.yaml")
+    )
+    items = [document_labels.LabellingItem(ids[0], "https://apnews.com/a", ())]
+    document_labels.label_documents(conn, items, big)
+    document_labels.label_documents(conn, items, small)
+    assert _publisher_class(conn, ids[0]) == ("official", big.labeller_program_version)
+
+
+def test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints(
+    conn: sqlite3.Connection, registry_path: Path
+) -> None:
+    """The runs are the ones named by checkpoints at this attempt's ``now``: research and lens
+    both, and nothing an earlier attempt checkpointed."""
+    from whiskeyjack_bot.tournament_state import append, question_fingerprint
+
+    question = _question(conn, "x")
+    fingerprint = question_fingerprint(question)
+    now = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+    earlier = datetime(2026, 12, 11, 11, 0, tzinfo=timezone.utc)
+    this_research = _store(conn, "run-now", 201, ["https://apnews.com/a"])
+    this_lens = _store(conn, "run-lens", 201, ["https://apnews.com/b"])
+    before = _store(conn, "run-before", 201, ["https://apnews.com/c"])
+    append(
+        conn,
+        "research_checkpoint",
+        fingerprint,
+        {"at": earlier.isoformat(), "run_ids": ["run-before"]},
+    )
+    append(
+        conn, "research_checkpoint", fingerprint, {"at": now.isoformat(), "run_ids": ["run-now"]}
+    )
+    append(
+        conn,
+        "local_lens_checkpoint",
+        fingerprint,
+        {"at": now.isoformat(), "lens_run_ids": ["run-lens"]},
+    )
+    counts = document_labels.label_checkpointed_runs(
+        conn, question, now, registry_path=registry_path
+    )
+    assert counts is not None and counts.publisher_written == 2
+    assert _labels(conn, this_research[0], "publisher_class") is not None
+    assert _labels(conn, this_lens[0], "publisher_class") is not None
+    assert _labels(conn, before[0], "publisher_class") is None

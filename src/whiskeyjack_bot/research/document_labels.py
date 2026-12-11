@@ -17,9 +17,9 @@ exactly one question: ``research_documents.document_id`` is the primary key and 
 ``retrieval_run_id`` is NOT NULL, and a run carries one ``question_id``. So the pair is
 (document, its run's question), and that is what this module labels.
 
-**Two writers, one rule.** :func:`label_run_documents` is the worker's: ``tournament.run_once``
-calls it once per question, after the question's phases and their checkpoints, with the question
-in hand. :func:`backfill` labels everything stored, taking each question's text from its forecast
+**Two writers, one rule.** :func:`label_checkpointed_runs` labels what one attempt stored:
+``tournament.run_once`` and ``pipeline_live.run_live`` (the ``run`` command) call it once per
+question, after the attempt and its checkpoints, with the question in hand. :func:`backfill` labels everything stored, taking each question's text from its forecast
 records. Both call :func:`label_documents`, and both skip a document that a labelling by **the
 same labeller string** already labelled under that set, so a second run writes nothing. A new
 registry is a new labeller string, so it writes a new labelling.
@@ -30,11 +30,11 @@ round 1, B3). A backward clock step, or a stale checkout rerunning an older regi
 cannot make an older registry's class current. It also refuses a ``publisher_class`` labelling
 that was not written from a registry (B4).
 
-**The worker's labeller cannot fail a poll.** Labels are a sidecar: nothing the forecast needs
-reads them, and the back-fill writes whatever the worker missed. :func:`label_run_documents`
-runs outside the question's wall-clock phase, under a deadline of its own, catches everything
-(that deadline included), logs one constant line naming the exception class, and returns
-``None``.
+**The per-attempt labeller cannot fail a poll.** Labels are a sidecar: nothing the forecast
+needs reads them, and the back-fill writes whatever an attempt missed. :func:`label_run_documents`
+runs outside the question's wall-clock phase, under a deadline of its own, and catches
+everything, that deadline included. It never leaves its transaction open (round 2). On failure
+it logs one constant line naming the exception class and returns ``None``.
 
 **Never a model input (AC6).** ``forecast/inputs.py`` does not import this module or the labels
 module; ``tests/unit/test_labels.py`` holds that statically and out of process.
@@ -46,6 +46,8 @@ URL, an id or a stored value; every wrap is ``from None``.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
+from contextlib import suppress
 import re
 import signal
 import sqlite3
@@ -99,7 +101,7 @@ class DocumentLabellingError(Exception):
 # read back strictly: a version is a positive integer with no leading zero, and the sha256 is 64
 # lower-case hex characters, as the registry produces them.
 _REGISTRY_LABELLER: Final = re.compile(
-    r"publisher-class-registry/v([1-9][0-9]{0,17})/sha256:[0-9a-f]{64}"
+    r"publisher-class-registry/v([1-9][0-9]*)/sha256:[0-9a-f]{64}"
 )
 
 
@@ -129,7 +131,9 @@ def current_publisher_class(
         raise DocumentLabellingError(
             "the document's publisher_class labels could not be read"
         ) from None
-    ranked: list[tuple[int, str, str, str, str]] = []
+    # The version is ranked as (digit count, digits): numeric order for any positive integer
+    # without a leading zero, with no ``int()`` and so no conversion limit (round 2, finding 3).
+    ranked: list[tuple[tuple[int, str], str, str, str, str]] = []
     for labelling in labellings:
         version = labelling.labeller.program_version
         matched = None if version is None else _REGISTRY_LABELLER.fullmatch(version)
@@ -139,7 +143,7 @@ def current_publisher_class(
             )
         ranked.append(
             (
-                int(matched.group(1)),
+                (len(matched.group(1)), matched.group(1)),
                 labelling.created_at_utc,
                 labelling.labelling_id,
                 labelling.as_dict()[PUBLISHER_CLASS_KEY],
@@ -353,9 +357,9 @@ def label_run_documents(
     registry_path: Path | str = DEFAULT_REGISTRY_PATH,
     timeout_seconds: float = LABEL_TIMEOUT_SECONDS,
 ) -> LabellingCounts | None:
-    """The worker's labeller: label the documents of ``run_ids``. **Never raises.**
+    """Label the documents of ``run_ids``. **Never raises.**
 
-    ``tournament.run_once`` calls it once per question, after the question's phases have
+    :func:`label_checkpointed_runs` calls it once per question, after the attempt's phases have
     finished and their checkpoints are written (review round 1, B1). Labelling used to run on
     the persist path, inside the question's wall-clock phase: the phase's ``_PhaseExpired`` is a
     ``BaseException``, so a deadline that fell during labelling escaped the catch below and failed
@@ -378,6 +382,47 @@ def label_run_documents(
     )
 
 
+def label_checkpointed_runs(
+    conn: sqlite3.Connection,
+    question: CanonicalQuestion,
+    now: datetime,
+    *,
+    registry_path: Path | str = DEFAULT_REGISTRY_PATH,
+) -> LabellingCounts | None:
+    """Label the documents of the runs this attempt's checkpoints name. **Never raises.**
+
+    The runs are the ones named by the ``research_checkpoint`` and ``local_lens_checkpoint``
+    events whose ``at`` is this attempt's ``now``, the rule the lens uses to decide that an
+    attempt bought research. Both drivers call it once per question, after the attempt and
+    outside every wall-clock phase: ``tournament.run_once`` (review round 1, B1) and
+    ``pipeline_live.run_live``, the standalone ``run`` command (round 2, finding 2). A run that
+    failed before its checkpoint, or research reused from an earlier attempt, is not named;
+    the earlier attempt or ``label-documents`` labels those.
+    """
+    from whiskeyjack_bot.tournament_state import events, question_fingerprint
+
+    at = now.isoformat()
+    try:
+        fingerprint = question_fingerprint(question)
+        run_ids: set[str] = set()
+        for kind, key in (
+            ("research_checkpoint", "run_ids"),
+            ("local_lens_checkpoint", "lens_run_ids"),
+        ):
+            for event in events(conn, kind, fingerprint):
+                if event.get("at") == at and isinstance(event.get(key), list):
+                    run_ids.update(value for value in event[key] if type(value) is str)
+    except Exception as exc:  # noqa: BLE001 -- a sidecar must not fail the attempt
+        _LOGGER.warning(
+            "document labels were not written for this run (%s); label-documents will write them",
+            type(exc).__name__,
+        )
+        return None
+    if not run_ids:
+        return None
+    return label_run_documents(conn, sorted(run_ids), question, registry_path=registry_path)
+
+
 def _best_effort(
     conn: sqlite3.Connection,
     read_items: Callable[[], list[tuple[str, str, int | None]]],
@@ -385,9 +430,14 @@ def _best_effort(
     registry_path: Path | str,
     timeout_seconds: float,
 ) -> LabellingCounts | None:
+    own_transaction = False
     try:
         if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
             raise DocumentLabellingError("another wall-clock phase is running")
+        if conn.in_transaction:
+            # The rollback below is only ours to run on a transaction we opened.
+            raise DocumentLabellingError("the connection is already inside a transaction")
+        own_transaction = True
         with phase_timeout(timeout_seconds):
             registry = load_registry(registry_path)
             domains = source_domains(question)
@@ -396,6 +446,13 @@ def _best_effort(
             ]
             return label_documents(conn, items, registry)
     except (Exception, _PhaseExpired) as exc:  # noqa: BLE001 -- deliberate: see the docstring
+        # Review round 2, finding 1. ``transaction`` runs BEGIN before its ``try`` and COMMIT
+        # after it, so a deadline landing at either edge leaves the transaction open, and the
+        # worker's next write (its heartbeat) would ride in it and be lost. The timer is
+        # disarmed by now (``phase_timeout``'s ``finally``), so this rollback cannot be cut short.
+        if own_transaction and conn.in_transaction:
+            with suppress(sqlite3.Error):
+                conn.execute("ROLLBACK")
         _LOGGER.warning(
             "document labels were not written for this run (%s); label-documents will write them",
             type(exc).__name__,
