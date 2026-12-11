@@ -3642,6 +3642,84 @@ def test_another_command_keeps_argparse_s_own_message(capsys: Any) -> None:
     assert "unrecognized arguments: --zq7-unknown" in capsys.readouterr().err
 
 
+# --- M1-369 review round 1, B1: the poll labels its documents after the question's phases ----
+
+
+def _label_rows(conn: sqlite3.Connection, label_set: str) -> int:
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM document_labels WHERE label_set = ?", (label_set,)
+        ).fetchone()[0]
+    )
+
+
+def _poll_documents(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM research_documents").fetchone()[0])
+
+
+def test_a_poll_labels_the_documents_its_research_stored(case: Any) -> None:
+    result = poll(case)
+    conn = case[0]
+    assert result["heartbeat"]["failures"] == 0
+    stored = _poll_documents(conn)
+    assert stored > 0
+    labelled = conn.execute(
+        "SELECT COUNT(DISTINCT document_id) FROM document_labels WHERE label_set = ?",
+        ("publisher_class",),
+    ).fetchone()[0]
+    assert labelled == stored
+
+
+@pytest.mark.parametrize("failure", ["raises", "deadline"])
+def test_a_labelling_failure_or_deadline_never_fails_the_poll(
+    case: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Round 1, B1. Labelling ran inside the question's phase, and a deadline that fell during
+    it failed the question before its research checkpoint. Now it runs after, under its own
+    deadline, and neither a failure nor that deadline reaches the question."""
+    import functools
+    import time
+
+    import whiskeyjack_bot.research.document_labels as document_labels
+
+    real_load = document_labels.load_registry
+    if failure == "raises":
+
+        def broken(path: Any) -> Any:
+            raise RuntimeError("zq7-registry-detail")
+
+        monkeypatch.setattr(document_labels, "load_registry", broken)
+    else:
+
+        def slow(path: Any) -> Any:
+            time.sleep(0.5)
+            return real_load(path)
+
+        monkeypatch.setattr(document_labels, "load_registry", slow)
+        monkeypatch.setattr(
+            document_labels,
+            "label_run_documents",
+            functools.partial(document_labels.label_run_documents, timeout_seconds=0.05),
+        )
+    result = poll(case)
+    conn = case[0]
+    assert result["heartbeat"]["failures"] == 0
+    assert _poll_documents(conn) > 0
+    assert _label_rows(conn, "publisher_class") == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM tournament_events WHERE kind = 'research_checkpoint'"
+        ).fetchone()[0]
+        >= 1
+    )
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM tournament_events WHERE kind = 'question_failure'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
 # --- M1-377: an ordinary lock-file failure is StorageFailure, never a raw OSError -----------
 
 _LOCK_DETAIL = "zq7-lock-detail"  # an OSError's own text; it must reach no message or traceback

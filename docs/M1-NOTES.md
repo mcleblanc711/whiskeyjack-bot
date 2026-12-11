@@ -19125,3 +19125,432 @@ leakage guard refuses anyway.
 
 Round 1 **APPROVE** on `d0cb89e`, no blockers. Its one non-blocking note, the byte-length
 claim, was corrected in the test comment and above before the merge.
+
+## M1-369 — publisher-class registry and resolution-source match labels (D63 RQ2/RQ6; D53)
+
+**What shipped.** The first two production label sets, written into M1-615's `document_labels`
+(`022`). There is no migration, no dependency and no AppConfig field.
+
+- `labels.py` registers `publisher_class` v1 and `resolution_source_match` v1. `LABEL_REGISTRY`
+  is no longer empty, and `test_labels.py:PUBLISHED` pins both.
+- `config/publisher_classes.yaml` is a reviewed registry: 575 registrable domains, each with
+  one class. `research/publishers.py` is its loader and `publisher_class(url, registry)`.
+- `research/quality.py:matches_source_domain` is the match rule, factored out of
+  `missing_source_domains`.
+- `research/document_labels.py` writes both sets. `label_checkpointed_runs` runs once per
+  question, after the attempt and its checkpoints, from both drivers: the worker
+  (`tournament.run_once`) and the standalone `run` command (`pipeline_live.run_live`). The
+  back-fill command `label-documents` writes the same labels. Round 1 moved labelling out of
+  retrieval and round 2 added the `run` driver: see *Review round 1* and *Review round 2*.
+- `report.py` reads `publisher_class` labels for the M5-807 sources block.
+  `REPORT_SCHEMA_VERSION` goes from 2 to 3.
+
+### Measured coverage (AC3), 2026-12-04, live ledger, read-only
+
+The registry's 575 domains were picked as the smallest set, ranked by combined share, that
+covers at least 80% of **both** populations:
+- **Supplied:** the documents in forecast records' sources, 5,127 of them. This is the AC's
+  population.
+- **Stored:** every `research_documents` row, 6,275 of them.
+
+The hand-off measured stored documents only: 487 domains for 80%. That set covers just 77.6%
+of *supplied* documents, which would have failed AC3. Supplied alone needs 522 domains; both
+need 533.
+
+| class | supplied | % | stored | % |
+|---|---:|---:|---:|---:|
+| official | 1,170 | 22.8 | 1,480 | 23.6 |
+| national_news | 979 | 19.1 | 1,108 | 17.7 |
+| specialist | 906 | 17.7 | 1,096 | 17.5 |
+| aggregator | 401 | 7.8 | 464 | 7.4 |
+| reference | 209 | 4.1 | 279 | 4.4 |
+| wire | 206 | 4.0 | 253 | 4.0 |
+| local_news | 178 | 3.5 | 204 | 3.3 |
+| social | 110 | 2.1 | 146 | 2.3 |
+| forecasting_platform | 28 | 0.5 | 159 | 2.5 |
+| **labelled** | **4,187** | **81.7** | **5,189** | **82.7** |
+| unlabelled | 940 | 18.3 | 1,086 | 17.3 |
+
+`resolution_source_match` on the same copy: 2,588 `match`, 3,498 `no_match` and 42
+`no_named_source`. A further 147 documents get no match label, because their question (26
+runs) has no forecast record, so the ledger holds none of its text.
+
+### Decision — the owner reviews a registry Claude Code drafted in-session (owner, 2026-12-04)
+
+There were three options: hand-author about 530 entries, make a paid one-off model draft, or
+amend the 80%. The owner chose a draft written in this session, at no API cost, which the owner
+reviews before commit. The file header records that provenance. 44 boundary calls were listed
+for the review (see *Standing risk*). The registry is a file; nothing calls a model at runtime.
+
+On 2026-12-11 the owner accepted the registry **as drafted**, all 44 boundary calls included. No
+entry changed, so the sha pinned on 2026-12-04 is the committed file's.
+
+### Decision — the vocabulary, and where it lives
+
+`publisher_class` v1 has eleven values: `aggregator`, `forecasting_platform`, `local_news`,
+`national_news`, `official`, `other`, `reference`, `social`, `specialist`, `unlabelled` and
+`wire`.
+- The slugs satisfy `labels._VALUE`.
+- `unlabelled` keeps `report.py`'s existing spelling. `report.UNLABELLED` is now defined as
+  `labels.UNLABELLED_CLASS`, and a test holds it in the vocabulary.
+- The registry may not assign `unlabelled`; it is the runtime value for an unlisted domain.
+
+The vocabulary stays in code, as M1-615 decided: a file would make a published version
+editable in place. The domain→class map is a file, as AC1 requires. The loader validates
+every class against the registered vocabulary version the file names.
+
+The class definitions and boundary rules are in the file header, so a reviewer of the file
+sees them beside the entries:
+- A national news agency is a `wire` whatever its ownership (TASS, Xinhua, Yonhap, Anadolu).
+- A state broadcaster is `national_news`.
+- Business dailies are `specialist`.
+- yahoo.com is `aggregator`, t.me is `social`, wikipedia.org is `reference`, and metaculus.com
+  is `forecasting_platform`.
+
+That is D53 in practice: every class is a type of publisher, never a credibility grade, and
+never a judgement by country or regime.
+
+### Decision — `label_set_version` is the vocabulary; the registry is in the labeller (owner, 2026-12-04)
+
+The hand-off suggested deriving the label-set version from the file's version. That would make
+every domain addition a code change and a new pin, with the same vocabulary registered under N
+versions. Instead:
+- `label_set_version` is 1, the frozen vocabulary.
+- Every labelling's `labeller_program_version` is
+  `publisher-class-registry/v<registry_version>/sha256:<sha256 of the file's bytes>`.
+- `test_publishers.py:REGISTRY_PINS` pins the sha per `registry_version`. An edit without a
+  version bump fails that test, and so does a bump without a pin.
+
+### Decision — the back-fill skips a document *any* labelling by the same labeller string labelled
+
+The brief asked for one of two behaviours: a second run writes nothing, or it adds a labelling
+that the reader resolves as the latest. This item does both, keyed on the labeller string:
+- The same registry (the same version and bytes) writes nothing on a rerun.
+- A new registry writes one new labelling per document, and it is current because its
+  **registry version** is higher (`current_publisher_class`), whatever the clock says.
+- Rerunning an *older* registry after a newer one writes nothing where it already labelled, and
+  where it writes, its labelling is not current.
+
+The skip rule is "has any labelling by this labeller", not "is the latest by this labeller".
+The skip query reads `document_labels` directly. It is a decision about whether to write, not a
+fact anything reports. Facts are read only through the verified reader. *(As first written, this
+section said the reader resolved the newest registry "by `created_at_utc`" and that an older
+rerun "writes nothing". Round 1 showed both were wrong: B3 below.)*
+
+### Decision — two label sets, and the match keyed on the document
+
+`publisher_class` and `resolution_source_match` are different facts with different inputs and
+different version lifecycles. A registry edit must not rewrite match labels, and a change to the
+match rule must not rewrite classes, so each set has its own labeller string. The two are tested
+apart (`test_a_new_registry_writes_a_new_labelling...` asserts that match labels are not
+rewritten).
+
+The match depends on a question, and `document_labels` names only a document. That is sound,
+because a document has exactly one question:
+- `research_documents.document_id` is the primary key;
+- its `retrieval_run_id` is NOT NULL;
+- the run carries one `question_id`.
+
+So the pair is (document, its run's question). A `question_labels` row cannot hold a fact about
+a document.
+
+### Decision — the registry key keeps `www.` (`canonical.dns_host_identity`)
+
+The key is `privatesuffix(dns_host_identity(host))`. `dns_host_identity` is `host_identity` with
+the `www.` strip split out, and `host_identity` is now `dns_host_identity(value).removeprefix("www.")`,
+which is behaviour-identical. The comparison form `comparable_host` strips `www.`, and that is
+wrong exactly when `www` *is* the registrable label. `gov.uk`, `gov.pl`, `gov.br` and `gob.pe`
+are public suffixes, so `www.gov.uk` is a registrable domain and `gov.uk` has none. Measured live
+before the fix: 37 documents from those four sites, all government sources, could never have
+been classed. The public-suffix reduction already drops a `www.` that is a subdomain
+(`www.forbes.com` to `forbes.com`), so the key needs no strip.
+
+`comparable_host` is still what the match rule compares with (AC4, AC5). It is unchanged, and
+so is its `www.` convention.
+
+An IP literal has no registrable domain. `privatesuffix("127.0.0.1")` answers `"0.1"`, so
+`registrable_domain` checks with `ipaddress` first.
+
+### Decision — the worker's labeller catches everything
+
+`label_run_documents` runs after the question's phases, in its own transaction and under its own
+deadline. It catches `Exception` and the deadline's `_PhaseExpired`, logs one constant line naming
+the exception class (never a URL or domain), and returns `None`. A sidecar label is not worth a failed poll, and `label-documents` writes
+whatever it missed. Tests cover four cases:
+- a missing registry;
+- a ledger refusal partway through a run (the whole run's labels roll back together);
+- a bug (a `TypeError` whose text is the secret host, which does not reach the log);
+- the default path reading the committed registry.
+
+This is the one broad `except` in the item, and it is deliberate.
+
+### Decision — the back-fill takes question text from forecast records, and never guesses
+
+The ledger keeps a question's resolution criteria only on its forecast records. For each
+question, `_question_domains` reads every record through `read_forecast_record` (verified):
+- If all records agree on `source_domains`, that is the answer. Live: all 359 questions agree.
+- If they disagree, there is no answer.
+- If there is no record, there is no answer.
+
+With no answer, the document gets a class and **no** match label. An unknown question is not a
+question that names nothing.
+
+### Decision — `label-documents` is a top-level command
+
+The `research` group's help says "read-only views". The back-fill writes, so it sits beside
+`ingest-resolutions` and `score`. `--dry-run` opens the ledger read-only (`mode=ro`), and the
+dry run takes no write lock. It is documented in `docs/RUNBOOK.md` § 8, and
+`test_runbook.py`'s command pins moved with it.
+
+### Decision — entries are a list, and the YAML key is `publisher_class`, not `class`
+
+PyYAML keeps the last of two duplicate mapping keys. A class→domains mapping with a repeated
+`wire:` block would silently drop entries, whereas a list makes a duplicate a validation error.
+
+The key is `publisher_class` because `class` needs a pydantic alias. `sanitized_problems`
+renders only schema field names, so a missing `class` was reported as
+`entries.0.<withheld>: missing`, which is unactionable. The per-entry class check names
+`entries.N.publisher_class`. A second, file-level check holds the classes to the vocabulary
+version the file names.
+
+### Decision — the report reads `publisher_class` at vocabulary version 1, and names its registries
+
+`_publisher_class` reads the latest labelling through `read_document_labels` with
+`label_set_version=1`, so a future v2 vocabulary cannot mix with v1 in one report.
+- A document with no labelling, or whose registry labelling is `unlabelled`, goes in the one
+  `unlabelled` row.
+- Each supplied source in `records.jsonl` carries `publisher_class_registry`.
+- `sources.parameters.publisher_class_registries` lists the registries used.
+- `PUBLISHER_CLASS_LABELLER` is `publisher_class/v1`, and the `_LABELLER` callable seam is
+  removed.
+- `REPORT_SCHEMA_VERSION` goes from 2 to 3. `docs/SCHEMA.md` is updated, and its test is
+  updated with it.
+
+On the labelled live copy, the class rows partition all 5,071 supplied documents of the
+included records.
+
+### Review round 1 (CHANGES REQUESTED on `042cd7d`), and what changed
+
+Each of the four findings was reproduced against `042cd7d` before any fix.
+
+**B1 — a deadline during labelling failed the question.** Labelling ran on the persist path,
+inside the question's 480 s phase. `timeouts._PhaseExpired` is a `BaseException`, so the
+labeller's `except Exception` could not catch it. Reproduced: a 10 ms phase around
+`label_new_documents` with a slow registry read escaped as `TournamentError`. In the worker that
+fails the question before `research_checkpoint` is written, so a retry can buy the evidence
+again. Fix:
+- The hooks in `orchestrate._record` and `lens.run_lens` are reverted; both files equal master.
+- `tournament.run_once` labels once per question, after its phases, lens and shadow (since
+  round 2, through `document_labels.label_checkpointed_runs`).
+  It names the runs from this poll's `research_checkpoint` and `local_lens_checkpoint`, the same
+  rule the lens uses.
+- `label_run_documents` arms its own deadline (`LABEL_TIMEOUT_SECONDS`, 30 s) and catches it.
+- It refuses to start while another wall-clock phase is armed, because arming its own would
+  cancel that phase's timer.
+
+**B2 — the loader accepted two malformed shapes.** Reproduced:
+- `publisher_class: credible` then `publisher_class: wire` in one entry loaded as `wire`. A
+  repeated top-level `registry_version` did too.
+- `xn--a.com` loaded as its own key.
+
+Fix:
+- The loader is a `SafeLoader` subclass that refuses a repeated mapping key anywhere, with the
+  key withheld from the message.
+- An entry's domain must be one IDNA 2008 accepts and spells the same (`idna.encode(d) == d`).
+  All 575 committed entries pass.
+
+**B3 — a backward clock step left the old registry current.** The verified reader picks the
+newest labelling by `created_at_utc`. Reproduced two ways:
+- v1 written at 12:00:00, then v2 at 11:59:59: the report kept v1.
+- v2 first, then a stale v1 run later on a document v1 had not labelled: v1 became current.
+
+Fix: `labels.read_document_labellings` returns every verified labelling.
+`document_labels.current_publisher_class` ranks them by registry version, then time, then id,
+and the report reads through it.
+
+**B4 — the report emitted provenance it never checked.** The public writer accepts any program
+or model labeller for `publisher_class`. Reproduced: a `fixture-provenance-canary` labeller
+appeared in the report as the registry. Fix: `current_publisher_class` requires every
+`publisher_class` labelling's labeller to match `publisher-class-registry/v<N>/sha256:<64 hex>`
+exactly. Anything else is `DocumentLabellingError`, which the report raises as `ReportError`
+without echoing the labeller.
+
+**Non-blocking note, taken:** the runbook now says `resolution_source_match_unavailable` also
+counts questions whose forecast records disagree on the named domains.
+
+**Mutation check of the fixes, 6 of 6 killed.** The mutants:
+- drop the per-question call in `run_once`;
+- drop the armed-phase guard;
+- rank by clock instead of registry version;
+- loosen the provenance pattern;
+- use the plain `SafeLoader`;
+- drop the IDNA check.
+
+Catching `_PhaseExpired` beside `Exception` is near-equivalent. `phase_timeout` already turns
+the expiry into `TournamentError` at its boundary. The explicit catch covers the instant between
+the block's end and the timer's cancellation.
+
+### Review round 2 (CHANGES REQUESTED on `654f772`), and what changed
+
+Round 2 closed B2, B3 and B4. It kept B1 open on a narrower point and found two regressions
+introduced by round 1's fixes. Each of the three was reproduced by a test that failed first.
+
+**1. A deadline at a transaction edge left the worker's connection inside a transaction.**
+`lifecycle.transaction` runs `BEGIN IMMEDIATE` before its `try` and `COMMIT` after it. The
+labeller's own alarm landing just after BEGIN, or just before COMMIT, left the transaction
+open, and the worker's next write (its heartbeat) rode in it and was lost.
+- Reproduced by raising what the signal handler raises at those two points. The BEGIN case
+  failed. The COMMIT case at first passed: it simulated the alarm *after* COMMIT, when nothing
+  is open. Corrected to *before* COMMIT.
+- Fix: `label_run_documents` refuses to start inside a caller's transaction. After any failure
+  it rolls back a transaction it opened. Its timer is already disarmed by then
+  (`phase_timeout`'s `finally`), so the rollback cannot be cut short.
+- The fix is local to the labeller, not to `lifecycle.transaction`. The labeller is the only
+  timed caller this branch adds at that point of the poll. Moving `BEGIN` inside the `try` is a
+  change to every caller in the project, which is not this item's.
+
+**2. The standalone `run` command stopped labelling.** Round 1 moved labelling into
+`tournament.run_once`, which `run` never reaches.
+- Reproduced: `test_a_live_run_labels_every_document_its_research_stored` failed.
+- Fix: the per-question labeller is now `document_labels.label_checkpointed_runs`, and both
+  drivers call it after each attempt, outside every wall-clock phase. It cannot live in
+  `pipeline_live._attempt_question`, because `run_once` runs that inside its 480 s phase.
+
+**3. A registry version past 18 digits was refused by the reader.** The schema takes any
+positive integer, and round 1's provenance pattern capped it at 18 digits.
+- Reproduced with `registry_version: 1796990400000000000`.
+- Fix: the pattern takes any positive integer without a leading zero. Versions rank as (digit
+  count, digits), which is numeric order with no `int()` and so no conversion limit.
+
+**Mutation check of the round-2 fixes: 6 mutants, 6 killed.** The mutants:
+- drop the `run_live` call;
+- drop the rollback;
+- drop the in-transaction refusal;
+- rank versions as plain strings;
+- restore the 18-digit cap;
+- label every checkpoint of the question, not this attempt's.
+
+The last one survived the first run. It now fails
+`test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints`.
+
+### Review round 3 — APPROVE on `8f0523c`
+
+All seven findings from rounds 1 and 2 are closed; the reviewer reproduced each against the
+earlier revision and confirmed each fix at `8f0523c`.
+
+**Non-blocking, accepted as is: a retry that reuses its cutoff revisits the earlier attempt's
+runs.** `run_once` reuses a `question_started` cutoff younger than 30 minutes, so a retry's
+`now` can equal an earlier attempt's. `label_checkpointed_runs` then names that attempt's runs
+too. The cost is one skip query per already-labelled document: the skip rule means the same
+labeller writes nothing twice. A labelling the earlier attempt missed gets written, which is the
+back-fill's job anyway. Telling attempts apart would need a per-attempt id in both checkpoint
+payloads, a change to two journal event shapes for no change in what is stored. No backlog row.
+
+### Deviation — `forecasting_platform` is not in the backlog row's list (owner, 2026-12-04)
+
+metaculus.com (159 stored documents, 28 supplied), polymarket.com and kalshi.com fit none of
+the nine listed types. Putting them under `reference` or `other` would hide a class RQ2 should
+be able to isolate.
+
+### Rejected — a runtime model call per domain
+
+It is not replayable, it costs money every poll, and it guesses. AC2 requires that an unlisted
+domain is `unlabelled`.
+
+### Rejected — credibility tiers, or any national or regime dimension (D53)
+
+### Rejected — a column on `research_documents`
+
+It would move every stored packet hash (019's reason), and `submission_policy` recomputes that
+hash before approval.
+
+### Rejected — an AppConfig field for the registry path
+
+A new field retires the live activation. The path is cwd-relative like every other configured
+path (the worker's `WorkingDirectory` is the repository root), and `label-documents` takes
+`--registry`.
+
+### Rejected — `label_set_version` equal to `registry_version`
+
+See the versioning decision above.
+
+### Rejected — host-level classes inside one registrable domain
+
+`finance.yahoo.com` versus `sports.yahoo.com`. AC1 maps a registrable domain to one class, and
+a sub-host table is a second key space with its own precedence rules. Deferred.
+
+### Deferred (do not read the absence as an omission)
+
+- **M1-368** (AskNews per-article signals) and **M1-207** (question class): the next labellers.
+- **An RQ6 consumer of `resolution_source_match`.** The labels are written; no report reads them
+  yet. The source-alpha analysis (D63) is where that belongs.
+- **Host-level overrides** within a registrable domain, as above.
+- **The 18% unlabelled tail.** 922 more domains would be needed to reach 100%. A
+  `registry_version` 2 is the way to grow it.
+
+### Standing risk — not verifiable offline
+
+- **The classes are judgements.** 44 boundary calls were flagged for the owner's review, and the
+  owner accepted them as drafted (2026-12-11).
+  Examples: press-release wires (`prnewswire.com`, `globenewswire.com`) are classed `wire`,
+  reliefweb.int is `aggregator`, arxiv.org is `reference`, and business dailies are
+  `specialist`. A reclassification is a `registry_version` bump, and the back-fill writes the
+  new labelling.
+- **The live back-fill.** It was rehearsed on a backup-API copy of the live ledger (2026-12-04,
+  scratchpad tmpfs). All of the following were unchanged:
+  - 752 packet hashes;
+  - 359 record hashes;
+  - 75,838 rows;
+  - 118 schema objects.
+
+  The rehearsal found:
+  - 6,275 `publisher_class` labellings written and 6,128 `resolution_source_match`
+    labellings written;
+  - the dry run's counts equal to the real run's;
+  - a rerun that wrote 0;
+  - a run time of 3.5 s on tmpfs.
+
+  The live ledger is on a 7200 rpm disk. With about 32 batches there are about 32 fsyncs, so
+  seconds, not minutes. Run it between polls, after a backup.
+
+### On the mutation and property pass
+
+**Mutation.** Each mutant was run with `PYTHONDONTWRITEBYTECODE=1`, with `__pycache__` cleared
+first, and the file was restored from its saved text. Result: **22 mutants: 20 killed, 1
+survivor that exposed dead code (deleted), 1 equivalent.**
+
+The mutants covered:
+- **Registry key:** dropping `privatesuffix`, the DNS identity fold, the IP guard, or the
+  trailing-dot handling, and swapping in the `www.`-stripping identity.
+- **Loader:** allowing `unlabelled`, dropping the duplicate check, and dropping the
+  registrable-entry check.
+- **Skip rule:** inverting it, and ignoring the labeller.
+- **Persist path:** narrowing the broad catch.
+- **Question text:** guessing for an ambiguous or an unknown question.
+- **Match:** dropping `no_named_source`, dropping `comparable_host` on either side.
+- **Dry run:** writing anyway.
+- **Report:** ignoring labels, dropping the registry, and classing a reserved bucket.
+
+What the first run found:
+- **A redundant line.** The first run also survived "drop the trailing-dot strip", because
+  `dns_host_identity` already removes the root dot in all four spellings. The strip was dead
+  code and is deleted.
+- **One equivalent survivor.** The file-level check of each class against the file's own
+  vocabulary version is equivalent while one version is registered: the per-entry check against
+  every registered version catches the same values. It stays for the day a v2 vocabulary
+  exists.
+
+**Properties (`tests/property/test_publisher_properties.py`).** Strategies are built from the
+registry's own entries, never from random text.
+- **Every spelling of a listed domain finds its class.** The spellings are case, the four
+  root-dot spellings, `www.`, a subdomain, the U-label of an IDN entry, userinfo, a port and a
+  path.
+- **Every near miss is `unlabelled`.** The near misses are a lookalike label, the entry as a
+  subdomain of another domain, a changed suffix, the parent public suffix, a sibling under
+  `blogspot.com`, `gov.uk`, `co.uk` and an IP literal.
+- **Vacuity guard.** `test_the_strategies_reach_the_cases_that_matter` uses `find` to show that
+  each hard shape is drawn.
+- **The loader** never raises outside its own error type and never echoes a marker.
+- **The registry replays** from its YAML form.
+- **`missing_source_domains` equals its pre-M1-369 body**, copied verbatim as an oracle, over
+  near-miss hosts. A second guard shows the oracle reaches both verdicts.

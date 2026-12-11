@@ -492,6 +492,7 @@ version: 11
 | `ingest-resolutions` | appends resolution rows and `resolved` events | **GET**; an ntfy push per `withheld` record (M4-807) | no |
 | `score` | appends local and platform score rows and `scored` events | no | no |
 | `report` | **read-only**; writes the report under `storage.export_root` | no | no |
+| `label-documents` | appends `document_labels` rows (`--dry-run`: **read-only**) | no | no |
 | `mcp-serve` | **read-only**; one snapshot per tool call, writes nothing | no (stdio only) | no |
 | `research language-census` | **read-only**; reads AskNews artifacts | no | no |
 | `research lens-report` | **read-only** | no | no |
@@ -752,6 +753,30 @@ earlier report. The contract is `docs/SCHEMA.md`.
 - `refused:` and exit `4` mean a stored row did not verify (a hash, a digest or a score that
   no longer matches its evidence) or the output directory already holds a report. The message
   names the rule, never the value.
+
+#### Document labels: publisher class and resolution-source match (M1-369)
+
+The report's `publisher_classes` rows read each supplied document's `publisher_class` label.
+The worker writes both labels as documents are stored. `label-documents` writes them for
+everything already stored, and catches up anything the worker's labelling missed (it logs
+`document labels were not written for this run` when that happens; a poll never fails on it):
+
+```bash
+uv run whiskeyjack-bot label-documents --config config.yaml --dry-run
+uv run whiskeyjack-bot label-documents --config config.yaml
+```
+
+- **Run it between polls, after a backup**, like `init-ledger`. It only appends, and SQLite
+  serializes it against the worker, but it is a write to the live ledger.
+- **A second run writes nothing.** A document this registry (`config/publisher_classes.yaml`,
+  identified by its `registry_version` and sha256) already labelled is skipped. After an edit
+  to the registry, a run writes one new labelling per document, and the report reads the
+  newest.
+- The output is JSON counts: written and skipped per label set, documents by class, and
+  `resolution_source_match_unavailable` — documents whose question has no forecast record, or
+  whose forecast records disagree on the named domains, so the ledger has no one question text
+  to match against. Those get a class and no match label.
+- `--dry-run` opens the ledger read-only and reports what a real run would write.
 
 ### 9. The local-source lens (opt-in, collect-only)
 

@@ -28,7 +28,7 @@ from source_rows import (
     build_source_ledger,
 )
 
-import whiskeyjack_bot.report as report_module
+from whiskeyjack_bot.labels import Labeller, append_document_labels
 from whiskeyjack_bot.forecast.inputs import SourceReference
 from whiskeyjack_bot.ledger import connect, connect_readonly
 from whiskeyjack_bot.query.tools import LedgerQuery
@@ -168,7 +168,7 @@ def test_the_rows_are_hand_counted(generated: Path) -> None:
     unstored = _row(block, "providers", UNSTORED)
     assert (unstored["n"], unstored["supplied"], unstored["cited"]) == (17, 32, 31)
     assert unstored["distinct_cited"] == 2
-    # One class today: every document is unlabelled (M1-369 not merged).
+    # One class: the fixture ledger carries no labels, so every document is unlabelled.
     (only,) = block["publisher_classes"]
     assert only["key"] == {"publisher_class": UNLABELLED}
     assert (only["n"], only["supplied"], only["cited"]) == (19, 42, 38)
@@ -281,7 +281,14 @@ def test_no_document_text_title_url_or_publisher_reaches_any_output_file(
     entry_fields = {
         field for line in _records(generated) for e in line["supplied_sources"] for field in e
     }
-    assert entry_fields == {"source_id", "content_sha256", "provider", "publisher_class", "cited"}
+    assert entry_fields == {
+        "source_id",
+        "content_sha256",
+        "provider",
+        "publisher_class",
+        "publisher_class_registry",
+        "cited",
+    }
 
 
 def test_the_block_states_associations_not_effects(generated: Path) -> None:
@@ -291,21 +298,58 @@ def test_the_block_states_associations_not_effects(generated: Path) -> None:
     assert "D63" in block["statement"]
 
 
-# ── the publisher-class seam (M1-369) ────────────────────────────────────────
+# ── the publisher-class labels (M1-369) ──────────────────────────────────────
+
+REGISTRY_V1 = "publisher-class-registry/v1/sha256:" + "a" * 64
+REGISTRY_V2 = "publisher-class-registry/v2/sha256:" + "b" * 64
 
 
-def test_a_labeller_fills_the_class_rows_without_a_shape_change(
-    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _label_every_stored_document(path: Path, value: str, labeller: str) -> int:
+    """Label every stored document through the production writer; return how many."""
+    conn = connect(path)
+    try:
+        ids = [row[0] for row in conn.execute("SELECT document_id FROM research_documents")]
+        for document_id in ids:
+            append_document_labels(
+                conn,
+                document_id=document_id,
+                label_set="publisher_class",
+                label_set_version=1,
+                labels={"class": value},
+                labeller=Labeller.program(labeller),
+            )
+    finally:
+        conn.close()
+    return len(ids)
+
+
+def test_stored_labels_fill_the_class_rows_without_a_shape_change(
+    ledger: Path, tmp_path: Path
 ) -> None:
-    write_report(template, tmp_path / "before")
-    monkeypatch.setattr(report_module, "_LABELLER", lambda document: "wire")
-    write_report(template, tmp_path / "after")
+    write_report(ledger, tmp_path / "before")
+    assert _label_every_stored_document(ledger, "wire", REGISTRY_V1) >= 9
+    write_report(ledger, tmp_path / "after")
     before, after = _report(tmp_path / "before"), _report(tmp_path / "after")
     classes = {row["key"]["publisher_class"]: row for row in after["sources"]["publisher_classes"]}
-    # Stored, hash-matched documents take the label; the reserved buckets never do.
+    # Stored, hash-matched documents take the label; the reserved buckets never do, even
+    # though the hash_mismatch document is stored and labelled.
     assert classes["wire"]["supplied"] == 9  # asknews 5 + exa 4
     assert classes[UNLABELLED]["supplied"] == 33  # unstored 32 + hash_mismatch 1
     assert after["sources"]["providers"] == before["sources"]["providers"]
+    assert before["sources"]["parameters"]["publisher_class_registries"] == []
+    assert after["sources"]["parameters"]["publisher_class_registries"] == [REGISTRY_V1]
+    assert after["sources"]["parameters"]["publisher_class_labeller"] == "publisher_class/v1"
+    named = {
+        (entry["provider"], entry["publisher_class_registry"])
+        for line in _records(tmp_path / "after")
+        for entry in line["supplied_sources"]
+    }
+    assert named == {
+        ("asknews", REGISTRY_V1),
+        ("exa", REGISTRY_V1),
+        (UNSTORED, None),
+        (HASH_MISMATCH, None),
+    }
 
     def keys(value: Any, prefix: str = "") -> set[str]:
         if isinstance(value, dict):
@@ -319,14 +363,49 @@ def test_a_labeller_fills_the_class_rows_without_a_shape_change(
     assert keys(after) == keys(before)
 
 
-@pytest.mark.parametrize("label", ["", "   ", None, 7])
-def test_a_labeller_returning_a_non_string_or_blank_class_is_refused(
-    template: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: object
+def test_a_registry_unlabelled_domain_shares_the_unlabelled_row_and_names_its_registry(
+    ledger: Path, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(report_module, "_LABELLER", lambda document: label)
-    with pytest.raises(ReportError, match="publisher-class labeller"):
-        write_report(template, tmp_path / "out")
+    _label_every_stored_document(ledger, "unlabelled", REGISTRY_V1)
+    write_report(ledger, tmp_path / "out")
+    block = _report(tmp_path / "out")["sources"]
+    (only,) = block["publisher_classes"]
+    assert only["key"] == {"publisher_class": UNLABELLED} and only["supplied"] == 42
+    assert block["parameters"]["publisher_class_registries"] == [REGISTRY_V1]
+
+
+def test_the_newest_registry_s_labelling_is_the_one_the_report_reads(
+    ledger: Path, tmp_path: Path
+) -> None:
+    _label_every_stored_document(ledger, "wire", REGISTRY_V1)
+    _label_every_stored_document(ledger, "official", REGISTRY_V2)
+    write_report(ledger, tmp_path / "out")
+    block = _report(tmp_path / "out")["sources"]
+    classes = {row["key"]["publisher_class"] for row in block["publisher_classes"]}
+    assert classes == {"official", UNLABELLED}
+    assert block["parameters"]["publisher_class_registries"] == [REGISTRY_V2]
+
+
+def test_a_stored_label_outside_the_vocabulary_refuses_the_report_without_echoing_it(
+    ledger: Path, tmp_path: Path
+) -> None:
+    """A value read back out of the ledger is untrusted: the verified reader refuses it."""
+    _label_every_stored_document(ledger, "wire", REGISTRY_V1)
+    conn = sqlite3.connect(ledger)
+    conn.isolation_level = None
+    conn.execute("DROP TRIGGER document_labels_no_update")
+    conn.execute("UPDATE document_labels SET label_value = ?", (TEXT_CANARY.lower()[:60],))
+    conn.close()
+    with pytest.raises(ReportError, match="a document label") as caught:
+        write_report(ledger, tmp_path / "out")
+    assert TEXT_CANARY.lower()[:60] not in str(caught.value)
     assert not (tmp_path / "out").exists()
+
+
+def test_the_report_s_unlabelled_bucket_is_the_vocabulary_s_value() -> None:
+    from whiskeyjack_bot.labels import PUBLISHER_CLASS_V1
+
+    assert UNLABELLED in (PUBLISHER_CLASS_V1.values_for("class") or ())
 
 
 # ── refusals and the shared lookup ───────────────────────────────────────────

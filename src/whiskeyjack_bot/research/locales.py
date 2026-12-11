@@ -78,6 +78,17 @@ _PATH_PREFIX = re.compile(r"/[A-Za-z0-9._~%-]+(?:/[A-Za-z0-9._~%-]+)*")
 _PUBLIC_SUFFIXES = PublicSuffixList()
 
 
+def privatesuffix(host: str) -> str | None:
+    """The registrable domain of ``host`` by the public-suffix list, or ``None`` (M1-369).
+
+    The one public entry to the list this module already holds, so a second module does not
+    reach for the private instance or build its own. ``None`` for a bare public suffix
+    (``co.uk``, ``gov.uk``) and for anything the list cannot reduce.
+    """
+    result = _PUBLIC_SUFFIXES.privatesuffix(host)
+    return result if type(result) is str else None
+
+
 class LocaleError(Exception):
     """The locale registry could not be loaded, or a caller passed the wrong shape.
 

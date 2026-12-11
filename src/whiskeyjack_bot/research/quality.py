@@ -198,14 +198,28 @@ def missing_source_domains(
     domains = source_domains(question)
     if not domains:
         return ()
-    wanted = {comparable_host(named) for named in domains}
     for document in packet.documents:
-        if not usable(document, question, now, days):
-            continue
-        carried = host(document.canonical_url)
-        if carried is not None and comparable_host(carried) in wanted:
+        if usable(document, question, now, days) and matches_source_domain(
+            document.canonical_url, domains
+        ):
             return ()
     return domains
+
+
+def matches_source_domain(url: str, domains: tuple[str, ...]) -> bool:
+    """Whether ``url``'s host is one of ``domains``, by :func:`missing_source_domains`'s rule.
+
+    Factored out of that function for M1-369's ``resolution_source_match`` label, which AC5
+    requires be "computed by research.quality's existing rule" rather than a second copy of
+    it: the document's host as written (:func:`host`) and each named domain, both reduced by
+    :func:`comparable_host`, compared for equality. A subdomain is a different host, exactly
+    as it always was here. ``missing_source_domains`` is unchanged in behaviour, which
+    ``tests/property/test_publisher_properties.py`` holds against the pre-refactor body.
+    """
+    carried = host(url)
+    if carried is None:
+        return False
+    return comparable_host(carried) in {comparable_host(named) for named in domains}
 
 
 def usable_packet(

@@ -152,6 +152,7 @@ DOCUMENTED_COMMANDS: Final = frozenset(
         "experiment",
         "ingest-resolutions",
         "init-ledger",
+        "label-documents",
         "reconcile-submission",
         "release-key",
         "replay",
@@ -167,7 +168,7 @@ DOCUMENTED_COMMANDS: Final = frozenset(
         "verify-submission",
     }
 )
-DOCUMENTED_INVOCATION_COUNT: Final = 24
+DOCUMENTED_INVOCATION_COUNT: Final = 26
 
 
 def subparsers_of(parser: ArgumentParser) -> dict[str, ArgumentParser]:

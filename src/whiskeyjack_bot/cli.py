@@ -197,6 +197,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--question-id", type=int, help="restrict to the forecast records of one question"
     )
 
+    label_documents = subparsers.add_parser(
+        "label-documents",
+        help=(
+            "write the publisher_class and resolution_source_match labels of every stored "
+            "document (M1-369); append-only, skips what this registry already labelled, "
+            "calls no provider"
+        ),
+    )
+    label_documents.add_argument("--config", default="config.yaml", type=Path)
+    label_documents.add_argument(
+        "--registry",
+        default=Path("config/publisher_classes.yaml"),
+        type=Path,
+        help="publisher-class registry (default: config/publisher_classes.yaml)",
+    )
+    label_documents.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="open the ledger read-only and report what would be written; write nothing",
+    )
+
     score = subparsers.add_parser(
         "score",
         help=(
@@ -1095,6 +1116,53 @@ def _run_verify_submission(args: argparse.Namespace) -> int:
         return EXIT_OK
     finally:
         connection.close()
+
+
+def _run_label_documents(args: argparse.Namespace) -> int:
+    """Label every stored document under ``publisher_class`` and ``resolution_source_match``.
+
+    The back-fill half of M1-369 (the persist path labels new documents as they are stored).
+    Append-only and idempotent: a document this registry already labelled is skipped, so a
+    second run writes nothing. ``--dry-run`` opens the ledger read-only. Prints one JSON
+    object of counts and class names only -- no URL, domain or document text.
+    """
+    import dataclasses
+    import json
+
+    from whiskeyjack_bot.config import ConfigError
+    from whiskeyjack_bot.env_verify import EXIT_CONFIG_INVALID, EXIT_ENV_MISSING, EXIT_OK
+    from whiskeyjack_bot.research.allowlist import AllowlistError
+    from whiskeyjack_bot.research.document_labels import DocumentLabellingError, backfill
+    from whiskeyjack_bot.research.publishers import PublisherRegistryError, load_registry
+
+    try:
+        config = _load_verified_config(args.config)
+    except ConfigError as exc:
+        print(exc)
+        return EXIT_CONFIG_INVALID
+    except AllowlistError as exc:
+        print(exc)
+        return EXIT_ENV_MISSING if exc.is_filesystem_error else EXIT_CONFIG_INVALID
+    try:
+        registry = load_registry(args.registry)
+    except PublisherRegistryError as exc:
+        print(exc)
+        return EXIT_ENV_MISSING if exc.is_filesystem_error else EXIT_CONFIG_INVALID
+    if args.dry_run:
+        connection = _open_readonly_ledger(config.storage.sqlite_path)
+    else:
+        connection = _open_existing_ledger(config.storage.sqlite_path)
+    if connection is None:
+        return EXIT_REFUSED
+    try:
+        summary = backfill(connection, registry, dry_run=args.dry_run)
+    except DocumentLabellingError as exc:
+        print(f"refused: {exc}")
+        return EXIT_REFUSED
+    finally:
+        connection.close()
+    print(json.dumps(dataclasses.asdict(summary), indent=2, sort_keys=True))
+    return EXIT_OK
 
 
 def _run_ingest_resolutions(args: argparse.Namespace) -> int:
@@ -2643,6 +2711,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_verify_submission(args)
     if args.command == "ingest-resolutions":
         return _run_ingest_resolutions(args)
+    if args.command == "label-documents":
+        return _run_label_documents(args)
     if args.command == "score":
         return _run_score(args)
     if args.command == "run":

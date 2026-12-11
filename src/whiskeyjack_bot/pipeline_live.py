@@ -1323,6 +1323,13 @@ def run_live(
             forecaster=forecaster_client,
         )
         outcomes.append(outcome)
+        # M1-369 (review round 2, finding 2): label what this attempt's research stored, after
+        # the attempt and outside any wall-clock phase. Never raises. ``run_once`` calls the
+        # same helper after its own attempts; ``_attempt_question`` itself runs inside the
+        # tournament's phase, so the call cannot live there.
+        from whiskeyjack_bot.research.document_labels import label_checkpointed_runs
+
+        label_checkpointed_runs(conn, question, now)
         if outcome.cost_usd is not None:
             known_cost += outcome.cost_usd
         unpriced += outcome.unpriced_calls
