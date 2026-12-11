@@ -19554,3 +19554,75 @@ registry's own entries, never from random text.
 - **The registry replays** from its YAML form.
 - **`missing_source_domains` equals its pre-M1-369 body**, copied verbatim as an oracle, over
   near-miss hosts. A second guard shows the oracle reaches both verdicts.
+
+## M1-378 — the arm-spec number-spelling property respells only the one value it means to
+
+**What shipped.** In `tests/property/test_arm_spec_properties.py`,
+`test_the_hash_ignores_key_order_whitespace_and_number_spelling` now respells
+`inclusion_probability` by swapping that value for a unique slot in the reordered structure,
+serializing it, and replacing the slot's one token with the respelled number. Nothing else in the
+text can change.
+
+The first version ran a whole-text `str.replace(json.dumps(value), ...)`. On the draw
+`inclusion_probability = 0.8` with `prompt.version = "0.0.80"`, it also rewrote the version to
+`"0.0.800"`. The two files then differed in a real field, and the hashes rightly differed: a
+collision in the test, not a bug in the arm spec.
+
+No production code changed.
+
+**Why now.** It was found on 2026-12-02 on the M1-374 hotfix branch, and parked behind M1-373.
+On 2026-12-11 it failed M1-373's CI after M1-373's master sync: `test_the_hash_ignores_key_order_
+whitespace_and_number_spelling` failed with two different hashes. M1-373 moves the transform to
+the front of `specs()`, which changes what Hypothesis draws and made the collision reachable in a
+random run. Re-running CI would have hidden a defect the reorder had made more likely, so this
+item went first, on its own branch.
+
+### Decision — a slot in the parsed structure, not a replace anchored on the key
+
+The AC allows either, and both would work: `json.dumps` writes the key separator as `": "` at
+every `indent` the test draws, so an anchored replace would be stable too. *(The first version of
+this note said otherwise; round 1 corrected it.)* The slot was chosen because it does not depend
+on the serializer's spacing at all, and it states the intent directly: this one value, nothing
+else. The slot is a NUL-delimited string that no drawn field can contain, because labels, paths and versions
+are drawn from ASCII regexes. The test asserts that it appears exactly once, rather than trusting
+that. It also asserts that the respelled text still parses to the same value, so the respelling
+cannot silently change the number.
+
+### Decision — the collision draw is pinned with `@example`
+
+AC2. The example is a minimal valid spec with `version: "0.0.80"` and
+`inclusion_probability: 0.8`. It **fails on the old test body** (reproduced: the two hashes
+differed) and passes on the new one. Because it runs on every invocation, the AC3 mutation check
+is deterministic, not a matter of the random draws.
+
+### Deviation — none
+
+### Rejected — re-running M1-373's CI
+
+The failure was real and known, and M1-373's reorder is what made it likely. A green re-run would
+have merged a branch that makes an existing flake more frequent.
+
+### Deferred (do not read the absence as an omission)
+
+- None. M1-373 merges after this one, with its master sync bringing this fix.
+
+### Standing risk — not verifiable offline
+
+None. The input is synthetic and the check is deterministic for the pinned example.
+
+### Mutation check (AC3)
+
+The unmutated test passes. Each of these mutants of `load_arm_spec` fails it:
+- **hash the raw file bytes** instead of the canonical form;
+- **normalize key order and whitespace but keep each number's spelling**: a sha256 over
+  `json.dumps(json.loads(raw, parse_float=str), sort_keys=True)`. This mutant is exactly "stops
+  normalizing number spelling", and the pinned example kills it on every run.
+
+The whole file then passed three times under the `dev` profile.
+
+### Review
+
+Round 1 **APPROVE** on `dd72f3b`, no blockers. The first candidate was refused by the runner for
+a trailing space after the commit line (the chore branch fixes that) and consumed no round; it
+was also an APPROVE with no findings. The accepted round's one note, that the anchored-replace
+rationale overstated a spacing risk, was taken above before the merge.

@@ -17,11 +17,12 @@ Reach is measured: ``test_the_strategy_reaches_every_transform_kind`` fails if a
 from __future__ import annotations
 
 import json
+import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from whiskeyjack_bot.experiment.errors import ExperimentError
@@ -139,8 +140,33 @@ def test_a_valid_spec_hash_is_stable_across_the_persisted_form(data: dict[str, A
     assert arm_sha256(again) == arm_sha256(spec)
 
 
+# M1-378: the draw that broke the first version. A whole-text replace of "0.8" also rewrote
+# the prompt version "0.0.80" to "0.0.800", a real field, so the hashes rightly differed.
+_RESPELL_COLLISION: dict[str, Any] = {
+    "spec_schema_version": "1.0.0",
+    "name": "a",
+    "model": ASTRA,
+    "reasoning_effort": "high",
+    "prompt": {"path": "a.md", "version": "0.0.80", "sha256": "0" * 64},
+    "transform": {
+        "kind": "random_subset",
+        "seed": 0,
+        "inclusion_probability": 0.8,
+        "unit": "document",
+    },
+    "samples": 1,
+    "selection": {},
+}
+
+# Stands in for the respelled number while the text is built. A NUL never appears in a drawn
+# field (labels, paths and versions are regex-drawn ASCII), so the token is unique; the test
+# asserts that too, rather than trusting it.
+_NUMBER_SLOT = "\x00respelled-number\x00"
+
+
 @settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(specs(), st.randoms(use_true_random=False), st.integers(min_value=0, max_value=4))
+@example(_RESPELL_COLLISION, random.Random(0), 0)
 def test_the_hash_ignores_key_order_whitespace_and_number_spelling(
     tmp_path: Path, data: dict[str, Any], rng: Any, indent: int
 ) -> None:
@@ -155,12 +181,21 @@ def test_the_hash_ignores_key_order_whitespace_and_number_spelling(
 
     first, second = tmp_path / "a.json", tmp_path / "b.json"
     first.write_text(json.dumps(data), encoding="utf-8")
-    text = json.dumps(shuffled(data), indent=indent or None)
+    reordered = shuffled(data)
+    respelled = None
     if "inclusion_probability" in data["transform"]:
+        # M1-378: respell that one value's token and nothing else. It is swapped for a unique
+        # slot in the parsed structure, serialized, and the slot's token replaced, so no other
+        # field's text can change (the first version's whole-text replace could).
         value = data["transform"]["inclusion_probability"]
-        text = text.replace(
-            json.dumps(value), f"{value!r}0" if "e" not in repr(value) else repr(value)
-        )
+        respelled = f"{value!r}0" if "e" not in repr(value) else repr(value)
+        reordered["transform"]["inclusion_probability"] = _NUMBER_SLOT
+    text = json.dumps(reordered, indent=indent or None)
+    if respelled is not None:
+        slot = json.dumps(_NUMBER_SLOT)
+        assert text.count(slot) == 1
+        text = text.replace(slot, respelled)
+        assert json.loads(text)["transform"]["inclusion_probability"] == value
     second.write_text(text, encoding="utf-8")
     assert load_arm_spec(first).sha256 == load_arm_spec(second).sha256
 
