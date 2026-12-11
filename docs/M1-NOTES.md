@@ -19579,9 +19579,11 @@ item went first, on its own branch.
 
 ### Decision — a slot in the parsed structure, not a replace anchored on the key
 
-The AC allows either. An anchored replace (`"inclusion_probability": 0.8`) depends on how
-`json.dumps` spaces the separator at each `indent`, which is the formatting the test varies. The
-slot is a NUL-delimited string that no drawn field can contain, because labels, paths and versions
+The AC allows either, and both would work: `json.dumps` writes the key separator as `": "` at
+every `indent` the test draws, so an anchored replace would be stable too. *(The first version of
+this note said otherwise; round 1 corrected it.)* The slot was chosen because it does not depend
+on the serializer's spacing at all, and it states the intent directly: this one value, nothing
+else. The slot is a NUL-delimited string that no drawn field can contain, because labels, paths and versions
 are drawn from ASCII regexes. The test asserts that it appears exactly once, rather than trusting
 that. It also asserts that the respelled text still parses to the same value, so the respelling
 cannot silently change the number.
@@ -19617,3 +19619,10 @@ The unmutated test passes. Each of these mutants of `load_arm_spec` fails it:
   normalizing number spelling", and the pinned example kills it on every run.
 
 The whole file then passed three times under the `dev` profile.
+
+### Review
+
+Round 1 **APPROVE** on `dd72f3b`, no blockers. The first candidate was refused by the runner for
+a trailing space after the commit line (the chore branch fixes that) and consumed no round; it
+was also an APPROVE with no findings. The accepted round's one note, that the anchored-replace
+rationale overstated a spacing risk, was taken above before the merge.
