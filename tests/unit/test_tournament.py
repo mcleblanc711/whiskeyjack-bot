@@ -3687,17 +3687,22 @@ def _fail_lock_stage(monkeypatch: pytest.MonkeyPatch, config: Any, stage: str) -
         monkeypatch.setattr(whiskeyjack_tournament.fcntl, "flock", flock)
 
 
-def _assert_storage_failure(raised: BaseException) -> None:
+_STAGE_MESSAGE = {
+    "mkdir": "cannot open the tournament worker lock",
+    "open": "cannot open the tournament worker lock",
+    "flock": "cannot take the tournament worker lock",
+    "unlock": "cannot release the tournament worker lock",
+}
+
+
+def _assert_storage_failure(raised: BaseException, stage: str) -> None:
     import traceback
 
     assert type(raised) is StorageFailure
-    # Constant, path included: M1-325 persists a TournamentError's text as the question's
-    # failure reason, and test_question_failure_reason's source scan holds every raise to it.
-    assert str(raised) in {
-        "cannot open the tournament worker lock",
-        "cannot take the tournament worker lock",
-        "cannot release the tournament worker lock",
-    }
+    # Constant, the path included, and exactly the one for the stage that failed: M1-325
+    # persists a TournamentError's text as the question's failure reason, and
+    # test_question_failure_reason's source scan holds every raise to a constant.
+    assert str(raised) == _STAGE_MESSAGE[stage]
     assert raised.__cause__ is None and raised.__suppress_context__
     rendered = "".join(traceback.format_exception(type(raised), raised, raised.__traceback__))
     assert _LOCK_DETAIL not in str(raised) and _LOCK_DETAIL not in rendered
@@ -3739,7 +3744,7 @@ def test_a_lock_file_failure_reaches_every_caller_as_storage_failure(
         _fail_lock_stage(monkeypatch, case[1], stage)
         with pytest.raises(TournamentError) as raised:
             call(case)
-    _assert_storage_failure(raised.value)
+    _assert_storage_failure(raised.value, stage)
 
 
 def test_contention_keeps_its_refusal_and_is_not_a_storage_failure(case: Any) -> None:
@@ -3764,7 +3769,7 @@ def test_an_unlock_failure_after_a_completed_body_is_storage_failure(
     with pytest.raises(TournamentError) as raised:
         with whiskeyjack_tournament.worker_lock(lock):
             pass
-    _assert_storage_failure(raised.value)
+    _assert_storage_failure(raised.value, "unlock")
 
 
 def test_an_unlock_failure_never_replaces_the_bodys_own_error(

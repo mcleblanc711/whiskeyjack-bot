@@ -117,7 +117,9 @@ def worker_lock(path: Path) -> Iterator[None]:
     Contention is :class:`TournamentError` ("a tournament worker is already running"). Any
     other ``OSError`` -- creating the directory, opening the file, taking or releasing the
     lock -- is :class:`StorageFailure` (M1-377), raised ``from None`` so the OS's own text is
-    not chained; the path is rendered, as every configured path is (M1-401). An unlock
+    not chained. The message is constant, the path included: M1-325 records a
+    ``TournamentError``'s text as the question's failure reason, and the source scan in
+    ``test_question_failure_reason`` holds every raise to that. An unlock
     failure is reported only when the block itself succeeded: closing the file releases the
     lock regardless, and an error the block raised is the one the caller needs.
     """

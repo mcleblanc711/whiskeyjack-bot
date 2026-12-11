@@ -18945,3 +18945,12 @@ permits a monkeypatch to do.
 Mutation, with `PYTHONDONTWRITEBYTECODE=1` and `__pycache__` cleared: **8 mutants, 8 killed.**
 They narrowed each of the three `except OSError` clauses, dropped the suppression on the error
 path, dropped `from None` on two raises, and swapped the contention and `OSError` clauses.
+
+### Review
+
+Round 1 **APPROVE** on `c1e829f`, no blockers. Its two non-blocking notes were taken before the
+merge, with no behaviour change:
+- The `worker_lock` docstring still said the path is rendered. It now says the message is
+  constant and why (M1-325).
+- Each lock stage's test now asserts that stage's exact message, not any of the three. A mutant
+  that swaps the open and take messages fails it.
