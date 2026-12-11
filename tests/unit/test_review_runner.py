@@ -38,7 +38,33 @@ def test_valid_review(verdict):
 @pytest.mark.parametrize(
     "answer",
     [
+        f"Reviewed commit: {HEAD}  \nVerdict: APPROVE\n",
+        f"Reviewed commit: {HEAD}\t\nVerdict: CHANGES REQUESTED \n",
+        f"Reviewed commit: {HEAD} \r\nVerdict: APPROVE\t\r\n",
+    ],
+    ids=["spaces", "tab-and-space", "crlf"],
+)
+def test_trailing_whitespace_is_not_part_of_either_claim(answer):
+    runner.validate(answer, events(), "", HEAD, REQUEST)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
         "",
+        f"Reviewed commit: {HEAD}x\nVerdict: APPROVE",
+        f"Reviewed commit: {HEAD} \nVerdict: APPROVED",
+        f"Reviewed commit: {HEAD} \nVerdict: APPROVE but see below",
+        # Only space, tab and CR are trailing whitespace here; other Unicode spaces are not.
+        f"Reviewed commit: {HEAD}\u00a0\nVerdict: APPROVE\n",
+        f"Reviewed commit: {HEAD}\nVerdict: APPROVE\u00a0\n",
+        f"Reviewed commit: {HEAD}\u2003\nVerdict: APPROVE\n",
+        # A Unicode line boundary is not the end of the commit line (review round 2).
+        *(
+            f"Reviewed commit: {HEAD}{pad}{sep}extra\nVerdict: APPROVE\n"
+            for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
+            for pad in ("", " ")
+        ),
         "Please paste the request here. I haven't reviewed the code.",
         f"Reviewed commit: {'b' * 40}\nVerdict: APPROVE",
         f"Reviewed commit: {HEAD}\nNo blockers",

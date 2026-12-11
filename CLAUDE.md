@@ -28,8 +28,13 @@ first, stopping at the first failure. It pins the same hypothesis profile `revie
 pins, so a green `gate.sh` means the same thing as a green gate section in a review request:
 
 ```bash
-scripts/gate.sh            # ~85s total; ruff 0.5s, ruff format 0.1s, mypy 1.0s, pytest ~85s
+scripts/gate.sh            # ~20 min total; ruff 0.5s, ruff format 0.1s, mypy 1.0s, pytest ~19.5 min
 ```
+
+**Run it in the background, with no `timeout`.** The suite has grown from ~85 s to 1,174 s (7,000+
+tests; measured 2026-12-11), and `timeout 900` around it has killed a green run at exit 124. So
+has wrapping it in a 10-minute tool call. `run-review.sh --dry-run` runs the same four gates, so
+one of the two is enough per change.
 
 The four it runs, if you want them individually:
 
