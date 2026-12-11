@@ -18874,8 +18874,11 @@ with a message that names the field and never the value.
 agree, which is what a Metaculus payload carrying such an id produces:
 - `question_id = 2**63` raised a raw `OverflowError` from `sqlite3` at bind time.
 - `post_id = 2**63` raised the same.
-- `question_id = -1` and `0` were refused as `ForecastRecordError`, but only by the ledger's
-  foreign key, inside the transaction, with the `IntegrityError` as context.
+- `question_id = -1` and `0` were **stored**. With a research run carrying the same question
+  id, the writer accepted both (re-run 2026-12-11 with the guard call removed: 2 passed).
+  The schema has no foreign key on `question_id`, only on `retrieval_run_id`. This item's first
+  reproduction reported them refused inside the transaction. That was the fixture: its research
+  run carried a different question id. Corrected after round 1, which caught it.
 - A bool cannot pass the draft model (pydantic's lax `int` turns `True` into `1`), so it
   reaches the writer only through `model_copy`. There it was refused after the INSERT, by the
   read-back schema check.
@@ -18895,9 +18898,10 @@ two-part-guard lesson. Each half has its own killing case.
 
 ### Decision — the lower bound is 1, not SQLite's minimum
 
-The AC says "below 1". Metaculus ids are positive, and `-1` and `0` were already refused, by
-the foreign key inside the transaction. Refusing them before SQL turns that into a readable
-refusal that opens no transaction.
+The AC says "below 1". Metaculus ids are positive. Before this item, `-1` and `0` were stored
+whenever a research run with the same question id existed. Nothing in the schema refuses them,
+so this guard is the only thing that requires a positive id. It does so before SQL, without
+opening a transaction.
 
 ### Deviation — none
 
