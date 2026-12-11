@@ -66,6 +66,8 @@ near zero this time, with no other lane open when it started and one when it mer
 | Item | Branch | Worktree | Adds deps? | Migration | Started |
 | --- | --- | --- | --- | --- | --- |
 | M1-369 | feat/m1-369-publisher-class | whiskeyjack-m1-369 | no | none | 2026-12-04 |
+| M1-412 | feat/m1-412-gpt-6-2-astra | whiskeyjack-m1-412 | no | none | 2026-12-05 |
+| M1-615 | feat/m1-615-label-sidecars | whiskeyjack-m1-615 | no | 022 | 2026-12-03 |
 | M5-807 | feat/m5-807-source-axis | whiskeyjack-m5-807 | no | none | 2026-11-30 |
 | M5-809 | feat/m5-809-ledger-mcp | whiskeyjack-m5-809 | **yes** | none | 2026-11-30 |
 | M5-806 | feat/m5-806-replay-experiment-harness | whiskeyjack-m5-806 | no | none | 2026-11-17 |
