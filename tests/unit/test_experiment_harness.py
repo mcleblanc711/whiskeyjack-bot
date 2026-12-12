@@ -649,12 +649,20 @@ def test_a_question_that_opened_before_the_model_was_in_service_is_refused(
     assert leakage_reason(record.question, record.question.open_time) is None
 
 
-def test_gpt_6_2_astra_is_refused_for_a_question_that_opened_before_2026_11_18(
-    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+@pytest.mark.parametrize(
+    ("newer", "registered"),
+    [
+        ("openrouter/openai/gpt-6.2-astra", datetime(2026, 11, 18, tzinfo=timezone.utc)),
+        ("openrouter/openai/gpt-6.3-astra", datetime(2026, 12, 12, tzinfo=timezone.utc)),
+    ],
+)
+def test_a_newer_astra_is_refused_for_a_question_that_opened_before_it_was_in_service(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, newer: str, registered: datetime
 ) -> None:
-    """M1-412: the registered instant itself, not a monkeypatched one, and both sides of it."""
-    newer = "openrouter/openai/gpt-6.2-astra"
+    """M1-412 / M1-414: the registered instant itself, not a monkeypatched one, and both sides
+    of it."""
     instant = MODEL_IN_SERVICE[newer]
+    assert instant == registered
     question = read_forecast_record(live, case.record_id).question
     before = question.model_copy(update={"open_time": instant - timedelta(seconds=1)})
     at = question.model_copy(update={"open_time": instant})

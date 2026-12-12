@@ -18855,13 +18855,18 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
   "as filed".
 - AC6 (re-enable and first poll) remains a deploy step.
 
-### Live switch
+### Live switch — 2026-12-05 (filled in 2026-12-12, on M1-414's branch)
 
-*To be filled in at deploy:*
-- the backup path;
-- the merge commit;
-- the re-enabled activation (owner decision 2026-12-05: **$40**);
-- the first poll's `model_name`.
+- Backup `~/whiskeyjack-backups/whiskeyjack_bot.pre-m1-412.2026-12-05.sqlite3`: integrity ok,
+  schema 22, 359 records.
+- Merge `ea0b90c`, after the 12:35 CST poll.
+- `tournament enable` created policy `d68cec05…` and a new series `2f882ffe…`: $40 ceiling,
+  AskNews $10 (owner decision). The old series had $6.92 left.
+- The 12:40 poll succeeded with `series follow: rebound` to 33204. On 2026-12-11 at 14:20 CST the
+  series follow moved on to 33228.
+- **No forecast was ever written on GPT-6.2 Astra.** MiniBench released no question between this
+  switch and M1-414's. The newest record is still 47160 (2026-12-02, GPT-6 Astra). AC6's "first
+  poll records the new model_name" was therefore never observed for 6.2. M1-414 supersedes it.
 
 ## M1-375 — `append_forecast_version` refuses an id the ledger cannot store, before any SQL
 
@@ -19759,3 +19764,91 @@ decision heading said the bounds hold "for every seed". They held across the 30 
 which is all the evidence shows. The reviewer also reproduced the M1-378 collision
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
+
+## M1-414 — the tournament forecaster on GPT-6.3 Astra
+
+**What shipped.**
+- `forecast/priced.py` registers `openrouter/openai/gpt-6.3-astra` as
+  `PricedModel("openai/gpt-6.3-astra", 8, 40)`.
+- It records the model's in-service instant as `2026-12-12T00:00Z`.
+- `config/tournament.yaml` names it, and the README's model paragraph says so.
+
+M1-408's mechanism needed no change, as with M1-412: the ID, `max_price` and the reservation all
+come from the one registry entry.
+
+### Decision — a straight swap, a week after the last one, and why
+
+This was the owner's decision on 2026-12-12. Switching again so soon costs nothing measurable:
+- **GPT-6.2 Astra never forecast live.** MiniBench released no question between the M1-412
+  switch (2026-12-05) and this one. No 6.2 record exists outside the M1-412 smoke arm.
+- **No replay corpus is lost.** D62 already confined a 6.2 arm to questions opened after
+  2026-11-18, and only 3 of the 64 recorded since are scored. A 6.3 arm is confined to questions
+  opened after 2026-12-12, and there are none yet.
+
+### Decision — 8/40, read from the listing on 2026-12-12
+
+OpenRouter's `/api/v1/models/openai/gpt-6.3-astra/endpoints` lists these endpoints:
+
+| Endpoint | Price per M tokens (in/out) |
+| --- | --- |
+| OpenAI | 8/40 |
+| Amazon Bedrock (global) | 8/40 |
+| OpenAI `fast` | 16/80 |
+
+Every endpoint supports `reasoning` and allows up to 128,000 completion tokens. A `max_price` of
+8/40 excludes the `fast` tier, the same choice M1-408 and M1-412 made.
+
+**The reservation equals GPT-6.2 Astra's exactly.** The prices are the same, and
+`gpt-6.3-astra` is the same length as `gpt-6.2-astra`, so for the same messages the canonical
+body is the same length. The two bodies differ only in the `model` value. Three tests hold
+this:
+- a property over hostile messages;
+- the real reservation path in `test_tournament.py`;
+- a body-key comparison in `test_experiment_seams.py`.
+
+AC1 is written as an equality for that reason. M1-412's AC stated a ratio the byte-bound
+estimator could not meet, so this one states what the estimator actually computes.
+
+### Decision — in service from the end of the listing's `created` day
+
+The listing's `created` stamp is `2026-12-11T13:42:30Z`. The bound is the end of that day,
+`2026-12-12T00:00Z`, by the same rule as 6-Astra and 6.2.
+
+### Deviation
+
+None.
+
+### Rejected — the `~openai/gpt-astra-latest` alias, and why not
+
+OpenRouter lists an alias that follows the newest Astra. It would have made this item, and
+M1-412, unnecessary. A record must name the exact model that wrote it, and a reservation must be
+computed from known prices. An alias moves under the ledger without a commit, so a stored
+`model_name` would stop identifying the model, and its price could change with no review.
+
+### Rejected — retiring GPT-6.2 Astra from the registry
+
+The M1-412 smoke arm's three records name it, and the experiment store rebuilds a stored arm's
+request from its registered entry. Removing it costs replayability and buys nothing: an
+unconfigured registry entry is never called live. Its pinned digest and reservation literals did
+not move.
+
+### Deferred (do not read the absence as an omission)
+
+- **M5-810's comparison target.** M5-810 was filed as GPT-6 Astra beside **6.2** on questions
+  opened after 2026-11-18. With 6.2 never live, the useful comparison is 6-Astra beside **6.3**
+  on questions opened after 2026-12-12. Re-scoping the row is an owner decision, for when that
+  item comes up.
+
+### Standing risk — not verifiable offline
+
+- **Fewer routes.** 6.3 lists two base endpoints at 8/40 (OpenAI, Bedrock), where 6.2 listed
+  four. An outage of both gives `ModelOutcomeUnknown`, the existing explicit failure. It is not
+  a silent fallback to a pricier tier.
+- **Reasoning length against `MAX_OUTPUT_TOKENS`** (6,000). The smoke run below measures three
+  responses; the first live polls measure more.
+- **The BYOK upstream** must be entitled to 6.3. The smoke run checks `is_byok`.
+
+### Smoke run before merge
+
+*Pending owner approval.*
+

@@ -16,11 +16,11 @@ metaculus:
   request_jitter_seconds: 1.0
 model:
   provider: openrouter
-  # M1-412 (owner decision 2026-12-05): GPT-6.2 Astra, 8/40 per M (GPT-6 Astra, M1-408, was
-  # 10/50). Must be a key of forecast/priced.py PRICED_MODELS -- run_once refuses anything else.
-  # Changing this line changes config_sha256 and retires the live activation: re-run
-  # `tournament enable`.
-  name: openrouter/openai/gpt-6.2-astra
+  # M1-414 (owner decision 2026-12-12): GPT-6.3 Astra, 8/40 per M like GPT-6.2 Astra (M1-412,
+  # 2026-12-05, no live forecast written on it); GPT-6 Astra (M1-408) was 10/50. Must be a key of
+  # forecast/priced.py PRICED_MODELS -- run_once refuses anything else. Changing this line
+  # changes config_sha256 and retires the live activation: re-run `tournament enable`.
+  name: openrouter/openai/gpt-6.3-astra
   api_key_env: OPENROUTER_API_KEY
   temperature: null
   timeout_seconds: 120
