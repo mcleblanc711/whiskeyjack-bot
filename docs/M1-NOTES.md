@@ -19759,3 +19759,9 @@ decision heading said the bounds hold "for every seed". They held across the 30 
 which is all the evidence shows. The reviewer also reproduced the M1-378 collision
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
+
+## M1-321 — Packet-local syndication and source baseline
+
+[Rule, replay registration, counts, limitations and reproduction](SOURCE-BASELINE.md).
+The experiment runner accepts the versioned labeller. The live worker and the existing
+attribution report schema are unchanged. A4 remains a proposed experiment.

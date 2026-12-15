@@ -1140,3 +1140,20 @@ def test_a_testing_area_record_never_enters_a_replay_arm(
     monkeypatch.undo()
     assert "32977" in report.TEST_TOURNAMENTS
     assert runner.population(live) == ()
+
+
+def test_source_baseline_uses_the_same_gate(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+) -> None:
+    from whiskeyjack_bot.experiment.source_baseline import census
+    from whiskeyjack_bot.experiment.syndication import RULE, clusters
+
+    prepared = prepare_arm(_loaded(case, tmp_path), case.config, files_root=None)
+    assert prepared.labellers.clusters[RULE] is clusters
+    result = census(live, prepared)
+    assert result["selected"] == 1 and result["excluded"] == {}
+    assert result["counts"]["eligible"] == 1
+    assert result["counts"]["documents"] >= result["counts"]["clusters"] > 0
+    assert "https://" not in json.dumps(result)
+    assert census(live, prepared) == result
+    assert live.total_changes == 0
