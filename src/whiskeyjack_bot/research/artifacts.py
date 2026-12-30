@@ -204,7 +204,12 @@ def _require_envelope_text(envelope: dict[str, Any], key: str, path: Path) -> st
     return value
 
 
-def read_raw_responses(artifact_root: Path, relative_path: str) -> tuple[dict[str, Any], ...]:
+def read_raw_responses(
+    artifact_root: Path,
+    relative_path: str,
+    *,
+    expected_run: tuple[str, int, str] | None = None,
+) -> tuple[dict[str, Any], ...]:
     """Read back one run's raw provider bodies, for audit.
 
     Not on the replay path -- replay reads the ledger. A missing or corrupt artifact
@@ -216,6 +221,10 @@ def read_raw_responses(artifact_root: Path, relative_path: str) -> tuple[dict[st
     neither run id, question, provider nor timestamp was accepted as a valid
     artifact, which makes it an unattributable blob rather than a retrieval record
     (round 1, finding 7).
+
+    ``expected_run`` is the ``(retrieval_run_id, question_id, provider)`` of the ledger run
+    whose path this is. With it, an envelope that names any other run is refused (M1-368): the
+    path is a stored string, and what an artifact says it belongs to is the only check on it.
     """
     if type(relative_path) is not str or not relative_path:
         raise ArtifactError("relative_path must be a non-empty string")
@@ -242,8 +251,9 @@ def read_raw_responses(artifact_root: Path, relative_path: str) -> tuple[dict[st
         envelope = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except ArtifactError:
         raise
-    except (UnicodeDecodeError, ValueError):
-        # from None: a JSONDecodeError quotes the surrounding document text.
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # from None: a JSONDecodeError quotes the surrounding document text. RecursionError is
+        # what nesting past the decoder's depth raises, and it is not a ValueError (M1-368).
         raise ArtifactError(f"retrieval artifact is not valid JSON: {path}") from None
     if not isinstance(envelope, dict):
         raise ArtifactError(f"retrieval artifact is not a JSON object: {path}")
@@ -271,6 +281,12 @@ def read_raw_responses(artifact_root: Path, relative_path: str) -> tuple[dict[st
         raise ArtifactError(f"retrieval artifact written_at_utc has no offset: {path}")
     if type(envelope.get("question_id")) is not int:
         raise ArtifactError(f"retrieval artifact question_id is missing or malformed: {path}")
+    if expected_run is not None and expected_run != (
+        envelope["retrieval_run_id"],
+        envelope["question_id"],
+        envelope["provider"],
+    ):
+        raise ArtifactError(f"retrieval artifact belongs to another retrieval run: {path}")
     bodies = envelope.get("raw_responses")
     if not isinstance(bodies, list) or any(not isinstance(body, dict) for body in bodies):
         raise ArtifactError(f"retrieval artifact raw_responses is malformed: {path}")
