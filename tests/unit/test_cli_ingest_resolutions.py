@@ -31,7 +31,7 @@ from whiskeyjack_bot.cli import EXIT_REFUSED, main
 from whiskeyjack_bot.env_verify import EXIT_ENV_MISSING, EXIT_OK
 from whiskeyjack_bot.ledger import connect, initialize_ledger
 from whiskeyjack_bot.lifecycle import current_status, latest_resolution
-from whiskeyjack_bot import notify
+from whiskeyjack_bot import notify, resolution_ingest
 from whiskeyjack_bot.resolution_ingest import (
     ResolutionFetchError,
     ResolutionIngestError,
@@ -212,6 +212,9 @@ class _Response:
         self.content = json.dumps(payload).encode()
         self.text = self.content.decode()
         self.reason = "OK" if self.ok else "Not Found"
+        # The SDK's error message reads it. Without it every failure arrived as this fake's own
+        # AttributeError, not as the HTTPError a live 404 raises (M4-810).
+        self.url = "https://metaculus.invalid/SENTINEL-url"
 
     def json(self) -> object:
         return json.loads(self.content)
@@ -222,8 +225,9 @@ class _Response:
 
 
 class Wire:
-    def __init__(self, posts: dict[int, dict[str, Any]]) -> None:
+    def __init__(self, posts: dict[int, dict[str, Any]], *, missing_status: int = 404) -> None:
         self.posts = posts
+        self.missing_status = missing_status
         self.gets: list[str] = []
         self.posts_sent = 0
 
@@ -231,7 +235,7 @@ class Wire:
         self.gets.append(url)
         post_id = int(url.rstrip("/").rsplit("/", 1)[-1])
         if post_id not in self.posts:
-            return _Response({"detail": "Not found."}, status=404)
+            return _Response({"detail": "SENTINEL-body"}, status=self.missing_status)
         return _Response(self.posts[post_id])
 
     def post(self, *args: Any, **kwargs: Any) -> None:
@@ -311,20 +315,29 @@ def test_the_command_reads_and_records_and_never_posts(
     assert len(wire.gets) == 4 and wire.posts_sent == 0
 
 
+@pytest.mark.parametrize("status", [401, 403, 410, 429, 500, 503])
 def test_the_command_exits_refused_when_any_record_failed(
-    config_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
 ) -> None:
+    """Only a 404 is a deleted post (M4-810); every other status still fails the run."""
     connection = _ledger(config_file)
     try:
         seed_submitted(connection, "rec-a", question_id=45747, post_id=45556)
         seed_submitted(connection, "rec-gone", question_id=45748, post_id=45557)
     finally:
         connection.close()
-    wire = Wire({45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)})
+    wire = Wire(
+        {45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)},
+        missing_status=status,
+    )
     _install(monkeypatch, wire)
     assert main(["ingest-resolutions", "--config", str(config_file)]) == EXIT_REFUSED
     out = capsys.readouterr().out
     assert "record rec-gone  failed" in out and "records: 2  failed: 1" in out
+    assert "SENTINEL" not in out
     assert wire.posts_sent == 0
     connection = connect(
         Path(yaml.safe_load(config_file.read_text(encoding="utf-8"))["storage"]["sqlite_path"])
@@ -527,12 +540,12 @@ def test_the_alert_never_changes_the_exit_code(
 ) -> None:
     posts = _withheld_population(config_file)
     if also_failed:
-        del posts[45556]  # a 404: rec-a fails, which is what decides the exit code
+        del posts[45556]  # a 500: rec-a fails, which is what decides the exit code
     if mode == "no_notifier":
         monkeypatch.setattr(notify, "build_notifier", lambda config: None)
     else:
         pager.mode = mode
-    _install(monkeypatch, Wire(posts))
+    _install(monkeypatch, Wire(posts, missing_status=500))
     expected = EXIT_REFUSED if also_failed else EXIT_OK
     assert main(["ingest-resolutions", "--config", str(config_file)]) == expected
     assert f"failed: {1 if also_failed else 0}  withheld: 1" in capsys.readouterr().out
@@ -659,3 +672,184 @@ def test_two_withheld_records_on_one_question_each_page(
         "rec-w1",
         "rec-w2",
     ]
+
+
+# ── M4-810: settled posts are read weekly, deleted posts do not fail the run ─
+
+SETTLED = resolution_ingest.SETTLED_AFTER
+SLOT = timedelta(hours=6)
+
+
+def _slot_of(post_id: int, *, after: datetime) -> datetime:
+    """The first six-hour slot at or after ``after`` in which ``post_id`` is rechecked."""
+    moment = after
+    while int(moment.timestamp()) // 21600 % 28 != post_id % 28:
+        moment += SLOT
+    return moment
+
+
+def _ingest_at(conn: Any, platform: Any, moment: datetime, **kwargs: Any) -> dict[str, str]:
+    results = ingest_resolutions(conn, platform, clock=lambda: moment, **kwargs)
+    return {result.record_id: result.status for result in results}
+
+
+@pytest.mark.parametrize("kind", ["resolved", "annulled", "ambiguous"])
+def test_a_settled_post_is_fetched_once_in_a_week_of_runs(conn: Any, kind: str) -> None:
+    seed_submitted(conn, "rec-a", question_id=45747, post_id=45556)
+    platform = FakePlatform({45556: kind_payload("binary", kind, post_id=45556, question_id=45747)})
+    assert _ingest_at(conn, platform, T0) == {"rec-a": "appended"}
+    platform.fetches.clear()
+    week = [_ingest_at(conn, platform, T0 + SETTLED + SLOT * run)["rec-a"] for run in range(28)]
+    assert sorted(week) == ["not_due"] * 27 + ["unchanged"]
+    assert platform.fetches == [45556]
+
+
+def test_a_record_that_has_not_settled_is_fetched_every_run(conn: Any) -> None:
+    """The boundary, and the two kinds that never settle however long they have stood."""
+    seed_submitted(conn, "rec-a", question_id=45747, post_id=45556)
+    seed_submitted(conn, "rec-w", question_id=45748, post_id=45557)
+    seed_submitted(conn, "rec-u", question_id=45749, post_id=45558)
+    platform = FakePlatform(
+        {
+            45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747),
+            45557: kind_payload("binary", "withheld", post_id=45557, question_id=45748),
+            45558: kind_payload("binary", "unresolved", post_id=45558, question_id=45749),
+        }
+    )
+    _ingest_at(conn, platform, T0)
+    early = T0 + SETTLED - timedelta(seconds=1)
+    assert _ingest_at(conn, platform, early)["rec-a"] == "unchanged"
+    # A year on, in a slot that is none of theirs.
+    late = T0 + timedelta(days=365)
+    while int(late.timestamp()) // 21600 % 28 in {45556 % 28, 45557 % 28, 45558 % 28}:
+        late += SLOT
+    assert _ingest_at(conn, platform, late) == {
+        "rec-a": "not_due",
+        "rec-w": "unchanged",
+        "rec-u": "nothing_to_retract",
+    }
+
+
+def test_a_late_retraction_of_a_settled_record_is_still_seen(conn: Any) -> None:
+    """The recheck is a delay, not an exit: the change lands in the post's next slot, and the
+    record is then unsettled and read every run again."""
+    seed_submitted(conn, "rec-a", question_id=45747, post_id=45556)
+    platform = FakePlatform(
+        {45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)}
+    )
+    _ingest_at(conn, platform, T0)
+    platform.posts[45556] = kind_payload("binary", "unresolved", post_id=45556, question_id=45747)
+    due = _slot_of(45556, after=T0 + SETTLED)
+    assert _ingest_at(conn, platform, due - SLOT) == {"rec-a": "not_due"}
+    assert _ingest_at(conn, platform, due) == {"rec-a": "appended"}
+    assert _ingest_at(conn, platform, due + SLOT) == {"rec-a": "unchanged"}
+
+
+def test_a_group_post_waits_until_every_member_has_settled(conn: Any) -> None:
+    group, (first, second, _third) = _group_post(("yes", None, None))
+    seed_submitted(conn, "rec-g1", question_id=first, post_id=group["id"])
+    seed_submitted(conn, "rec-g2", question_id=second, post_id=group["id"])
+    platform = FakePlatform({group["id"]: group})
+    _ingest_at(conn, platform, T0)
+    off = _slot_of(group["id"], after=T0 + SETTLED) + SLOT
+    assert set(_ingest_at(conn, platform, off).values()) == {"unchanged"}
+    assert len(platform.fetches) == 2
+
+
+@pytest.mark.parametrize("override", [{"full": True}, {"question_id": 45747}])
+def test_an_operator_can_read_a_settled_post_now(conn: Any, override: dict[str, Any]) -> None:
+    seed_submitted(conn, "rec-a", question_id=45747, post_id=45556)
+    platform = FakePlatform(
+        {45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)}
+    )
+    _ingest_at(conn, platform, T0)
+    off = _slot_of(45556, after=T0 + SETTLED) + SLOT
+    assert _ingest_at(conn, platform, off) == {"rec-a": "not_due"}
+    assert _ingest_at(conn, platform, off, **override) == {"rec-a": "unchanged"}
+
+
+def _seed_deleted(config_file: Path, tournament_id: str, *, resolved: bool = False) -> None:
+    connection = _ledger(config_file)
+    try:
+        seed_submitted(connection, "rec-a", question_id=45747, post_id=45556)
+        seed_submitted(
+            connection, "rec-gone", question_id=45748, post_id=45557, tournament_id=tournament_id
+        )
+        if resolved:
+            ingest_resolutions(
+                connection,
+                FakePlatform(
+                    {45557: kind_payload("binary", "resolved", post_id=45557, question_id=45748)}
+                ),
+                question_id=45748,
+            )
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "tournament_id,resolved,pages",
+    [("33234", False, 1), ("33234", True, 0), ("bot-testing-area", False, 0)],
+)
+def test_a_deleted_post_is_reported_and_does_not_fail_the_run(
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pager: Pager,
+    tournament_id: str,
+    resolved: bool,
+    pages: int,
+) -> None:
+    """The live 2026-12-18 state, through the real SDK: exit 0, so `score` runs. Only a
+    tournament forecast whose outcome was never read is worth an alert."""
+    _seed_deleted(config_file, tournament_id, resolved=resolved)
+    wire = Wire({45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)})
+    _install(monkeypatch, wire)
+    assert main(["ingest-resolutions", "--config", str(config_file)]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "record rec-gone  gone: Metaculus no longer has this post (HTTP 404)" in out
+    assert "records: 2  failed: 0  withheld: 0  gone: 1  settled, not due: 0" in out
+    assert "SENTINEL" not in out
+    assert [title for title, _, _ in pager.pushes] == [
+        "whiskeyjack: a posted forecast's question is gone"
+    ] * pages
+    if pages:
+        _, priority, body = pager.pushes[0]
+        assert priority == "default"
+        assert "record=rec-gone" in body and "question=45748" in body and "SENTINEL" not in body
+
+
+def test_a_run_that_read_nothing_does_not_believe_its_404s(
+    config_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pager: Pager,
+) -> None:
+    """A wrong base URL or a lost account answers 404 to everything. That stays a failure."""
+    _seed_deleted(config_file, "33234")
+    _install(monkeypatch, Wire({}))
+    assert main(["ingest-resolutions", "--config", str(config_file)]) == EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert "records: 2  failed: 2  withheld: 0  gone: 0  settled, not due: 0" in out
+    assert pager.pushes == []
+
+
+def test_settled_records_are_counted_and_full_reads_them(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connection = _ledger(config_file)
+    try:
+        seed_submitted(connection, "rec-a", question_id=45747, post_id=45556)
+        posts = {45556: kind_payload("binary", "resolved", post_id=45556, question_id=45747)}
+        ingest_resolutions(connection, FakePlatform(posts), clock=lambda: T0)
+    finally:
+        connection.close()
+    off = _slot_of(45556, after=T0 + SETTLED) + SLOT
+    monkeypatch.setattr(resolution_ingest, "_utcnow", lambda: off)
+    wire = Wire(posts)
+    _install(monkeypatch, wire)
+    assert main(["ingest-resolutions", "--config", str(config_file)]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "rec-a" not in out and "settled, not due: 1" in out and wire.gets == []
+    assert main(["ingest-resolutions", "--full", "--config", str(config_file)]) == EXIT_OK
+    assert "record rec-a  unchanged" in capsys.readouterr().out and len(wire.gets) == 1

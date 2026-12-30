@@ -50,7 +50,7 @@ from whiskeyjack_bot.submission_live import (
     _conversion_context_or_refuse,
     _LIVE_ERROR_TYPES,
     _MAX_CATEGORIES,
-    _MAX_OPTION_LABEL,
+    _MAX_LABEL_BYTES,
     _MAX_SNAPSHOT_VALUES,
     BinaryPost,
     DiscretePost,
@@ -169,6 +169,8 @@ _PLAN_MESSAGE_PATTERNS = tuple(
         r"^payload\.[a-z_]+ names more than \d+ options, which is more than any Metaculus "
         r"multiple-choice question carries$",
         r"^payload\.[a-z_]+ keys must be non-blank option labels \(offending key withheld\)$",
+        r"^payload\.[a-z_]+ option labels render to more than \d+ bytes together, which a "
+        r"verification snapshot could not record \(offending keys withheld\)$",
         r"^payload\.[a-z_]+ must be a distribution: its probabilities must sum to 1 within "
         r"[\d.e-]+ \(observed sum withheld\)$",
         # Inherited from `canonical_payload_json`, which owns the accepted JSON domain.
@@ -682,13 +684,21 @@ def test_a_snapshot_is_storable_and_survives_its_own_round_trip(
 #
 # So the invariant is asserted directly, at the maximum of every accepted input at once.
 
+
+def _budgeted_labels(count: int, filler: str, share: float) -> tuple[str, ...]:
+    # Unique by the index suffix, and padded to ``share`` of the label budget with a character
+    # that costs one, six or twelve rendered bytes. Twelve is the real worst case: a character
+    # outside the BMP renders as a surrogate pair (M2-718).
+    unit = len(json.dumps(filler)) - 2
+    each = int((_MAX_LABEL_BYTES // count - 6) * share) // unit
+    return tuple(filler * each + f"{index:03d}" for index in range(count))
+
+
 MAXIMAL_LABELS = st.builds(
-    # Unique by the index suffix, and padded with a character `ensure_ascii=True` escapes
-    # to six bytes -- the worst case the bound was computed against, not the ASCII best
-    # case that would make any cap look sufficient.
-    lambda count, length: tuple(("é" * (length - 3)) + f"{index:03d}" for index in range(count)),
+    _budgeted_labels,
     count=st.integers(1, _MAX_CATEGORIES),
-    length=st.integers(4, _MAX_OPTION_LABEL),
+    filler=st.sampled_from(["a", "\u00e9", "\U0001f600"]),
+    share=st.one_of(st.just(1.0), st.floats(0.0, 1.0)),
 )
 
 
@@ -727,7 +737,7 @@ def test_no_accepted_input_can_cost_a_snapshot_its_evidence(
     **This is the property the three rounds should have been.** It says the thing the caps
     exist to guarantee, rather than a consequence of it: whatever the operator's payload
     and whatever the platform reports back, the snapshot fits `MAX_BODY_LENGTH` *and still names
-    its evidence*. Delete `_MAX_SNAPSHOT_VALUES`, or raise `_MAX_OPTION_LABEL`, and the
+    its evidence*. Delete `_MAX_SNAPSHOT_VALUES`, or raise `_MAX_LABEL_BYTES`, and the
     maximal envelope goes back over the limit and this fails.
 
     The `confirmed` case carries the stronger claim, because that is the row that makes an
