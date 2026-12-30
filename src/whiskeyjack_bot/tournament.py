@@ -831,6 +831,112 @@ def acknowledge_comment_absence(
     }
 
 
+# How many times a comment the platform refused with 429 may be posted again (M1-380). Each
+# try is one poll, so five covers about twenty-five minutes of throttling; past that the
+# record stays unresolved and an operator decides, as before.
+MAX_COMMENT_REPOSTS: Final = 5
+
+
+def _comment_refused_unprocessed(conn: sqlite3.Connection, record_id: str) -> bool:
+    """Whether **every** POST of this comment so far was answered with HTTP 429 (M1-380).
+
+    429 is the one status that says the request was turned away before it was handled, so it
+    is not the uncertain outcome the no-repeat rule is for. A timeout, a 5xx, any other 4xx,
+    a response without an id, or an attempt whose outcome was never recorded all are, and one
+    of them anywhere in the history closes this for good: a later 429 says nothing about an
+    earlier POST. ``comment_repost`` is appended before each repeat, so a process killed
+    mid-POST leaves one more attempt than there are recorded refusals.
+    """
+    if events(conn, "comment_receipt", record_id) or events(
+        conn, "comment_receipt_missing", record_id
+    ):
+        return False
+    attempts = len(events(conn, "comment_intent", record_id)) + len(
+        events(conn, "comment_repost", record_id)
+    )
+    failures = events(conn, "comment_post_failed", record_id)
+    return len(failures) == attempts and all(
+        # `type(...) is int`: a stored `429.0` is not a status this module wrote.
+        type(failure.get("http_status")) is int and failure["http_status"] == 429
+        for failure in failures
+    )
+
+
+def _repost_refused_comment(
+    conn: sqlite3.Connection, poster: Any, record_id: str, *, account_id: int, marker: str
+) -> bool:
+    """Post a comment again after a 429, or refuse. True only when a POST was made (M1-380).
+
+    The status is one witness that nothing was created; the platform is the second. The list
+    is read with ``require_complete`` and any comment carrying the marker refuses, even one the
+    matcher would not accept -- the acknowledgement's rule, for the same reason. The text is
+    the stored intent's, so every attempt sends the same bytes under the same marker.
+    """
+    intents = events(conn, "comment_intent", record_id)
+    reposts = events(conn, "comment_repost", record_id)
+    if len(intents) != 1 or len(reposts) >= MAX_COMMENT_REPOSTS:
+        return False
+    if not _comment_refused_unprocessed(conn, record_id):
+        return False
+    intent = intents[0]
+    if intent["account_id"] != account_id or intent["marker"] != marker:
+        return False
+    listing = poster.list_my_comments(intent["post_id"], account_id, require_complete=True)
+    if type(listing) is not list or any(
+        type(item) is not dict or type(item.get("text")) is not str or marker in item["text"]
+        for item in listing
+    ):
+        return False
+    append(
+        conn,
+        "comment_repost",
+        record_id,
+        {
+            "attempt": len(reposts) + 2,
+            "intent_sha256": digest(intent),
+            "comments_listed": len(listing),
+            "at": utcnow().isoformat(),
+        },
+    )
+    _post_comment(conn, poster, record_id, post_id=intent["post_id"], text=intent["text"])
+    return True
+
+
+def _post_comment(
+    conn: sqlite3.Connection, poster: Any, record_id: str, *, post_id: int, text: str
+) -> bool:
+    """One comment POST, its outcome recorded. False when the POST raised."""
+    try:
+        response = poster.create_private_comment(post_id, text)
+    except Exception as exc:
+        # M1-374: the type and, from the live poster, its value-free cause -- never the
+        # exception text, the response body or the comment. Before this the failure on
+        # 2026-11-30 (question 47094) returned here and left no trace at all.
+        failure = comment_post_failure(exc)
+        append(conn, "comment_post_failed", record_id, {**failure, "at": utcnow().isoformat()})
+        _LOGGER.warning(
+            "private comment post failed: %s (cause %s, status %s)",
+            failure["error_type"],
+            failure["cause_type"],
+            failure["http_status"],
+        )
+        return False
+    if isinstance(response, dict) and type(response.get("id")) is int:
+        append(conn, "comment_receipt", record_id, {"comment_id": response["id"]})
+    else:
+        # M1-374: a response without an int id is recorded as which of three shapes it
+        # was, never as the response. The verified read still decides the outcome.
+        reason = receipt_missing_reason(response)
+        append(
+            conn,
+            "comment_receipt_missing",
+            record_id,
+            {"reason": reason, "at": utcnow().isoformat()},
+        )
+        _LOGGER.warning("private comment response carried no comment id: %s", reason)
+    return True
+
+
 def complete_comment(
     conn: sqlite3.Connection,
     config: AppConfig,
@@ -879,9 +985,16 @@ def complete_comment(
             },
         )
         return True
-    if intents or not allow_post:
-        # A missing result in an immediate or delayed GET does not prove no creation.
+    if not allow_post:
         return False
+    if intents:
+        # A missing result in an immediate or delayed GET does not prove no creation, so an
+        # uncertain POST is never repeated. A 429 is not uncertain (M1-380).
+        if not _repost_refused_comment(
+            conn, poster, record_id, account_id=account, marker=marker
+        ) or _comment_refused_unprocessed(conn, record_id):
+            return False
+        return complete_comment(conn, config, poster, record_id, allow_post=False)
     text = comment_text(conn, record_id)
     intent = {
         "account_id": account,
@@ -892,36 +1005,10 @@ def complete_comment(
     }
     witness(conn, config.storage.artifact_root, record_id, intent)
     append(conn, "comment_intent", record_id, intent)
-    try:
-        response = poster.create_private_comment(record.post_id, text)
-    except Exception as exc:
-        # M1-374: the type and, from the live poster, its value-free cause -- never the
-        # exception text, the response body or the comment. Before this the failure on
-        # 2026-11-30 (question 47094) returned here and left no trace at all.
-        failure = comment_post_failure(exc)
-        append(conn, "comment_post_failed", record_id, {**failure, "at": utcnow().isoformat()})
-        _LOGGER.warning(
-            "private comment post failed: %s (cause %s, status %s)",
-            failure["error_type"],
-            failure["cause_type"],
-            failure["http_status"],
-        )
+    if not _post_comment(conn, poster, record_id, post_id=record.post_id, text=text):
         return False
-    if isinstance(response, dict) and type(response.get("id")) is int:
-        append(conn, "comment_receipt", record_id, {"comment_id": response["id"]})
-    else:
-        # M1-374: a response without an int id is recorded as which of three shapes it
-        # was, never as the response. The verified read below still decides the outcome.
-        reason = receipt_missing_reason(response)
-        append(
-            conn,
-            "comment_receipt_missing",
-            record_id,
-            {"reason": reason, "at": utcnow().isoformat()},
-        )
-        _LOGGER.warning("private comment response carried no comment id: %s", reason)
     # Success is exclusively the verified read, never a 2xx or printed message.
-    return complete_comment(conn, config, poster, record_id)
+    return complete_comment(conn, config, poster, record_id, allow_post=False)
 
 
 def status(conn: sqlite3.Connection, config: AppConfig) -> dict[str, Any]:

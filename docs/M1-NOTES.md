@@ -19759,3 +19759,70 @@ decision heading said the bounds hold "for every seed". They held across the 30 
 which is all the evidence shows. The reviewer also reproduced the M1-378 collision
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
+
+## M1-380 — a comment refused with 429 is posted again
+
+**What shipped.** `tournament.complete_comment` may repeat a comment POST when every attempt so far
+was recorded as HTTP 429. `_comment_refused_unprocessed` reads the history,
+`_repost_refused_comment` checks the platform and posts, and `_post_comment` is the POST and its
+recording, moved out of `complete_comment` unchanged. One new journal kind, `comment_repost`.
+
+**The live failure (2026-12-28).** Question 47615's forecast was confirmed at 12:36Z. Its comment
+POST was answered 429 at 12:37Z (`comment_post_failed`, `http_status: 429`, recorded thanks to
+M1-374). Every poll until 2026-12-30T12:12Z failed and paged. It ended with an
+`acknowledge-comment-absence`, so that forecast has no comment.
+
+### Decision — 429 is evidence, and the only status that is
+
+The standing rule is that an uncertain POST is never repeated. It is unchanged. A 429 says the
+request was not handled, and it is the only status that says so:
+- 408 and 425 also invite a retry, but a proxy can send them after the origin began work.
+- 503 is often sent before the origin sees a request, and often not.
+- Other 4xx refuse the body, so sending the same body again would be refused again.
+
+### Decision — two witnesses, not one
+
+The status could be wrong, so the platform is asked too: a listing read with `require_complete`
+(M1-374) must show no comment carrying the marker. As in the acknowledgement, a comment that carries
+the marker but fails the matcher counts as present. An incomplete or failed read stops the repeat.
+
+### Decision — the whole history decides, not the last failure
+
+A timeout followed by a 429 is still uncertain: the 429 says nothing about the first POST. The rule
+is a count. Attempts are the one `comment_intent` plus each `comment_repost`; every one must have a
+`comment_post_failed` with the exact int 429, and no receipt of either kind may exist. The repost
+row is written **before** the POST, so a process killed mid-POST leaves one attempt without an
+outcome, which closes reposting for good.
+
+### Decision — no second `comment_intent`
+
+`acknowledge_comment_absence` requires exactly one intent, and the repost sends that intent's stored
+text, so the bytes and the marker are the same on every attempt. The repost row carries the intent's
+digest.
+
+### Deviation
+
+`complete_comment`'s verifying call after a POST now passes `allow_post=False`. Before, an existing
+intent was enough to stop a second POST there; now an intent can lead to one, so the verifying read
+says so itself.
+
+### Rejected — waiting and retrying inside the same poll, and why not
+
+It would hold the worker lock during a rate limit that other questions' posts are also hitting.
+Polls are five minutes apart, which is the backoff.
+
+### Rejected — retrying a forecast POST on 429, and why not
+
+A forecast is the paid, scored write, with its own idempotency reservation and uncertain-outcome
+path (M2-708, M2-711). Nothing in this incident touched it.
+
+### Deferred (do not read the absence as an omission)
+
+- **The first 429 still fails its own poll** and sends one page. The next poll clears it.
+- **`Retry-After` is not read.** The journal records a status and no header.
+
+### Standing risk — not verifiable offline
+
+That Metaculus's 429 always precedes handling is inferred from what the status means, not measured.
+The listing check exists because of that. The unverified case is a comment created, answered 429,
+and also missing from a complete listing read at least one poll later.

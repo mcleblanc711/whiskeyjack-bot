@@ -3374,6 +3374,164 @@ def test_a_failed_comment_post_records_its_type_and_nothing_else(case: Any, capl
     assert len(_comment_rows(conn, "comment_post_failed")) == 1
 
 
+def _refused(status: int | None = 429) -> BaseException:
+    """What the live poster raises when Metaculus answers a comment POST with ``status``."""
+    from whiskeyjack_bot.metaculus.client import PosterContractError
+
+    return PosterContractError(
+        "Metaculus request failed; outcome may be uncertain",
+        cause_type="HTTPStatusError",
+        http_status=status,
+    )
+
+
+def _throttled_comment(case: Any) -> str:
+    """The live 47615 state (2026-12-28): forecast confirmed, comment POST answered 429."""
+    conn, _config, platform, _news, _model = case
+    platform.comment_error = _refused()
+    first = poll(case)
+    assert first["unresolved"] == 1 and first["heartbeat"]["failures"] == 1
+    (row,) = conn.execute(
+        "SELECT DISTINCT scope FROM tournament_events WHERE kind='comment_intent'"
+    ).fetchall()
+    return str(row[0])
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_throttled_comment_is_posted_again_and_the_poll_recovers(case: Any, closed: bool) -> None:
+    """M1-380. ``closed`` is 47615's case: only the recovery loop sees the record."""
+    conn, _config, platform, _news, model = case
+    record_id = _throttled_comment(case)
+    platform.comment_error, platform.empty = None, closed
+    later = poll(case)
+    assert later["comment_completed"] == 1 and later["unresolved"] == 0
+    assert later["heartbeat"]["failures"] == 0
+    assert platform.comment_posts == 2 and platform.posts == model.calls == 1
+    (repost,) = _comment_rows(conn, "comment_repost")
+    (intent,) = _comment_rows(conn, "comment_intent")
+    assert repost["attempt"] == 2 and repost["comments_listed"] == 0
+    assert repost["intent_sha256"] == tournament_state.digest(intent)
+    assert set(repost) == {"attempt", "intent_sha256", "comments_listed", "at"}
+    (comment,) = platform.comments
+    assert comment["text"] == intent["text"] and f"[whiskeyjack:{record_id}]" in comment["text"]
+    poll(case)
+    assert platform.comment_posts == 2, "a confirmed comment is never posted again"
+
+
+def test_reposting_stops_at_the_bound_and_leaves_the_record_to_an_operator(case: Any) -> None:
+    conn, _config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    bound = whiskeyjack_tournament.MAX_COMMENT_REPOSTS
+    for _ in range(bound + 3):
+        assert poll(case)["unresolved"] == 1
+    assert platform.comment_posts == bound + 1
+    assert [row["attempt"] for row in _comment_rows(conn, "comment_repost")] == list(
+        range(2, bound + 2)
+    )
+    # The M1-374 repair still applies: reposts share one intent.
+    assert _acknowledge(case, record_id)["acknowledged"] is True
+    assert poll(case)["heartbeat"]["failures"] == 0
+
+
+@pytest.mark.parametrize(
+    "error", [_refused(s) for s in (400, 403, 408, 425, 500, 503, None)] + [TimeoutError()]
+)
+def test_only_a_429_is_ever_posted_again(case: Any, error: BaseException) -> None:
+    case[2].comment_error = error
+    poll(case)
+    case[2].comment_error = None
+    assert poll(case)["unresolved"] == 1
+    assert case[2].comment_posts == 1
+
+
+@pytest.mark.parametrize("second", ["timeout", "no_id", "lost_response"])
+def test_an_uncertain_attempt_after_a_429_ends_the_reposting(case: Any, second: str) -> None:
+    """The next failure is uncertain, so what the first one said no longer decides."""
+    conn, _config, platform, _news, _model = case
+    _throttled_comment(case)
+    platform.hide_comments = True
+    if second == "timeout":
+        platform.comment_error = TimeoutError()
+    else:
+        platform.comment_error = None
+        platform.comment_response = {} if second == "no_id" else None
+        platform.lose_comment_response = second == "lost_response"
+    poll(case)
+    assert platform.comment_posts == 2
+    platform.comment_error, platform.lose_comment_response = _refused(), False
+    for _ in range(2):
+        assert poll(case)["unresolved"] == 1
+    assert platform.comment_posts == 2
+    assert len(_comment_rows(conn, "comment_repost")) == 1
+
+
+def test_a_process_killed_during_a_repost_never_posts_a_third_time(case: Any) -> None:
+    """The row is written before the POST, so a missing outcome reads as uncertain."""
+    conn, _config, platform, _news, _model = case
+    _throttled_comment(case)
+    platform.comment_error = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        poll(case)
+    assert platform.comment_posts == 2
+    platform.comment_error = None
+    assert poll(case)["unresolved"] == 1
+    assert platform.comment_posts == 2
+
+
+@pytest.mark.parametrize("state", ["public_marker", "unreadable", "incomplete", "not_a_list"])
+def test_a_throttled_comment_is_not_reposted_unless_the_list_shows_it_absent(
+    case: Any, state: str
+) -> None:
+    """The second witness. A comment carrying the marker that the matcher rejects still exists."""
+    from whiskeyjack_bot.metaculus.client import PosterContractError
+
+    conn, _config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    platform.comment_error = None
+    if state == "public_marker":
+        platform.list_override = [
+            {
+                "id": 7,
+                "text": f"[whiskeyjack:{record_id}]",
+                "author": 42,
+                "on_post": 1,
+                "is_private": False,
+            }
+        ]
+    elif state == "unreadable":
+        platform.list_override = [{"id": 7, "text": None}]
+    elif state == "not_a_list":
+        platform.list_override = ()
+    else:
+        real = platform.list_my_comments
+
+        def incomplete(post_id: int, account_id: int, *, require_complete: bool = False) -> Any:
+            if require_complete:
+                raise PosterContractError("Metaculus comment listing is incomplete")
+            return real(post_id, account_id)
+
+        platform.list_my_comments = incomplete
+    assert poll(case)["unresolved"] == 1
+    assert platform.comment_posts == 1
+    assert _comment_rows(conn, "comment_repost") == []
+
+
+def test_the_repost_decision_reads_the_complete_listing(case: Any) -> None:
+    conn, _config, platform, _news, _model = case
+    _throttled_comment(case)
+    platform.comment_error = None
+    seen: list[bool] = []
+    real = platform.list_my_comments
+
+    def listing(post_id: int, account_id: int, *, require_complete: bool = False) -> Any:
+        seen.append(require_complete)
+        return real(post_id, account_id)
+
+    platform.list_my_comments = listing
+    assert poll(case)["comment_completed"] == 1
+    assert True in seen
+
+
 def test_a_failed_live_comment_post_records_its_value_free_cause(case: Any) -> None:
     from whiskeyjack_bot.metaculus.client import PosterContractError
 
