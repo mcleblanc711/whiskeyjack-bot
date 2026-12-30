@@ -19865,3 +19865,7 @@ every caller.
 That Metaculus's 429 always precedes handling is inferred from what the status means, not measured.
 The listing check exists because of that. The unverified case is a comment created, answered 429,
 and also missing from a complete listing read at least one poll later.
+
+### Review
+
+Rounds 1 (`48ee6d5`) and 2 (`1eec14b`): CHANGES REQUESTED, fixed as described above. Round 3 (`476c818`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
