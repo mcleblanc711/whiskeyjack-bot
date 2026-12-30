@@ -1329,7 +1329,7 @@ def run_live(
         # tournament's phase, so the call cannot live there.
         from whiskeyjack_bot.research.document_labels import label_checkpointed_runs
 
-        label_checkpointed_runs(conn, question, now)
+        label_checkpointed_runs(conn, question, now, artifact_root=config.storage.artifact_root)
         if outcome.cost_usd is not None:
             known_cost += outcome.cost_usd
         unpriced += outcome.unpriced_calls

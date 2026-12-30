@@ -21,9 +21,17 @@ a new version added without a pin both fail it.
 
 **M1-615 registered no production label set** (owner decision, 2026-12-03): each labeller
 brings its own vocabulary. M1-369 registers ``publisher_class`` and ``resolution_source_match``;
-M1-368 (AskNews per-article signals), M1-207 (question form) and M1-360 (evidence roles) follow.
+M1-368 registers ``asknews_signals``; M1-207 (question form) and M1-360 (evidence roles) follow.
 Tests use a fixture registry through the ``registry`` argument, which every writer and reader
 takes.
+
+**A key may be closed by shape instead of by list (M1-368).** A provider's own values are not ours
+to enumerate: AskNews sends ``en-US``, ``Source Selection`` and any page rank. Such a key names a
+:data:`LabelShape`, and its stored value is one of two things: the provider's value in its canonical
+JSON spelling (``"en-US"`` with its quotes, ``-1``), or one of the bare words ``missing`` and
+``malformed``. The spelling is what keeps them apart: a provider string that reads ``missing`` is
+stored as ``"missing"``. :func:`provider_label` writes the form and :meth:`LabelSetVersion.admits`
+checks it, on the way in and on the way out. A set with no shaped key keeps the digest it had.
 
 **A labelling is one coherent unit.** One writer call labels one id under one set version, and
 every row it writes carries the same ``labelling_id``. :func:`read_document_labels` and
@@ -63,6 +71,15 @@ LABEL_SUBJECTS: tuple[LabelSubject, ...] = get_args(LabelSubject)
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _VALUE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_INTEGER = re.compile(r"-?[0-9]{1,19}")
+
+# What a key closed by shape admits (M1-368): the provider's own string, or its own integer.
+LabelShape = Literal["provider_integer", "provider_text"]
+LABEL_SHAPES: tuple[LabelShape, ...] = get_args(LabelShape)
+# The two values that are ours. Bare words, so no JSON spelling of a provider's value is either.
+MISSING_VALUE: Final = "missing"
+MALFORMED_VALUE: Final = "malformed"
+_MAX_PROVIDER_TEXT: Final = 200
 # Fixed width, so text order is time order: the reader's tiebreak compares these as text.
 # ASCII digits only: ``\d`` also matches every Unicode decimal digit.
 _CREATED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}\+00:00")
@@ -105,12 +122,50 @@ def _is_int(value: object, minimum: int) -> TypeGuard[int]:
     return type(value) is int and minimum <= value <= _SQLITE_INTEGER_MAX
 
 
+def provider_label(shape: LabelShape, value: object) -> str:
+    """The stored form of a provider's ``value`` under ``shape``. Never raises, never coerces.
+
+    ``None`` is ``missing``. A value of the wrong type (a boolean or a float is not an integer),
+    blank text, text over 200 characters or that SQLite cannot hold, and an integer outside
+    SQLite's range are ``malformed``. Anything else is the value itself in canonical JSON.
+    """
+    if value is None:
+        return MISSING_VALUE
+    if shape == "provider_text":
+        if type(value) is str and _non_blank(value) and len(value) <= _MAX_PROVIDER_TEXT:
+            return json.dumps(value, ensure_ascii=True)
+        return MALFORMED_VALUE
+    if shape == "provider_integer" and _is_int(value, _SQLITE_INTEGER_MIN):
+        return str(value)
+    return MALFORMED_VALUE
+
+
+def _is_provider_label(shape: LabelShape, label: str) -> bool:
+    """Whether ``label`` is a form :func:`provider_label` writes under ``shape``."""
+    if label in (MISSING_VALUE, MALFORMED_VALUE):
+        return True
+    try:
+        if shape == "provider_text":
+            # Only a string literal is parsed, so nested JSON never reaches the parser.
+            return label.startswith('"') and provider_label(shape, json.loads(label)) == label
+        if shape == "provider_integer":
+            return (
+                _INTEGER.fullmatch(label) is not None and provider_label(shape, int(label)) == label
+            )
+    except ValueError:
+        return False
+    return False
+
+
 # ── the registry ─────────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class LabelSetVersion:
     """One version of one label set: its subject and, per key, the values the key admits.
+
+    ``shapes`` holds the keys closed by a :data:`LabelShape` instead of a list (M1-368), in the
+    same canonical order. A key is in one or the other, never both.
 
     The vocabulary is held canonically -- keys sorted, each key's values sorted and distinct --
     so that two spellings of one vocabulary are one value with one :attr:`sha256`. Build one with
@@ -122,6 +177,7 @@ class LabelSetVersion:
     version: int
     subject: LabelSubject
     vocabulary: tuple[tuple[str, tuple[str, ...]], ...]
+    shapes: tuple[tuple[str, LabelShape], ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.name) is not str or not _NAME.fullmatch(self.name):
@@ -130,7 +186,9 @@ class LabelSetVersion:
             raise LabelError("a label set version must be an integer of at least 1")
         if type(self.subject) is not str or self.subject not in LABEL_SUBJECTS:
             raise LabelError("a label set's subject must be document or question")
-        if type(self.vocabulary) is not tuple or not self.vocabulary:
+        if type(self.vocabulary) is not tuple or type(self.shapes) is not tuple:
+            raise LabelError("a label set's vocabulary must be (key, values) pairs")
+        if not self.vocabulary and not self.shapes:
             raise LabelError("a label set version must have at least one key")
         keys: list[str] = []
         for entry in self.vocabulary:
@@ -148,13 +206,39 @@ class LabelSetVersion:
             keys.append(key)
         if keys != sorted(set(keys)):
             raise LabelError("a label set's keys must be sorted and distinct")
+        shaped: list[str] = []
+        for pair in self.shapes:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise LabelError("a label set's shapes must be (key, shape) pairs")
+            key, shape = pair
+            if type(key) is not str or not _NAME.fullmatch(key):
+                raise LabelError("a label key must be a lower-case identifier")
+            if type(shape) is not str or shape not in LABEL_SHAPES:
+                raise LabelError("a label key's shape is not a registered shape")
+            shaped.append(key)
+        if shaped != sorted(set(shaped)) or set(shaped) & set(keys):
+            raise LabelError("a label set's keys must be sorted and distinct")
 
     def values_for(self, key: str) -> tuple[str, ...] | None:
-        """The values ``key`` admits, or ``None`` when this version has no such key."""
+        """The values ``key`` lists, or ``None`` when this version lists none for it."""
         for name, values in self.vocabulary:
             if name == key:
                 return values
         return None
+
+    def shape_for(self, key: str) -> LabelShape | None:
+        """The shape ``key`` is closed by, or ``None`` when it is not a shaped key."""
+        return dict(self.shapes).get(key)
+
+    def has_key(self, key: str) -> bool:
+        return self.values_for(key) is not None or self.shape_for(key) is not None
+
+    def admits(self, key: str, value: str) -> bool:
+        """Whether ``value`` may be stored under ``key``. The writer and the reader both ask."""
+        shape = self.shape_for(key)
+        if shape is not None:
+            return _is_provider_label(shape, value)
+        return value in (self.values_for(key) or ())
 
     @property
     def sha256(self) -> str:
@@ -165,6 +249,8 @@ class LabelSetVersion:
                 "subject": self.subject,
                 "version": self.version,
                 "vocabulary": [[key, list(values)] for key, values in self.vocabulary],
+                # Absent when empty: a set published before M1-368 keeps the digest it is pinned by.
+                **({"shapes": [list(pair) for pair in self.shapes]} if self.shapes else {}),
             },
             ensure_ascii=True,
             separators=(",", ":"),
@@ -174,7 +260,11 @@ class LabelSetVersion:
 
 
 def label_set_version(
-    name: str, version: int, subject: LabelSubject, vocabulary: Mapping[str, Any]
+    name: str,
+    version: int,
+    subject: LabelSubject,
+    vocabulary: Mapping[str, Any],
+    shapes: Mapping[str, LabelShape] | None = None,
 ) -> LabelSetVersion:
     """Build a :class:`LabelSetVersion` from ``{key: values}``, canonicalizing the order.
 
@@ -195,7 +285,12 @@ def label_set_version(
         if len(set(listed)) != len(listed):
             raise LabelError("a label key's values must be distinct")
         pairs.append((key, tuple(sorted(listed))))
-    return LabelSetVersion(name, version, subject, tuple(sorted(pairs)))
+    if shapes is None:
+        shapes = {}
+    if not isinstance(shapes, Mapping) or any(type(key) is not str for key in shapes):
+        raise LabelError("a label set's shapes must be a mapping of key to shape")
+    shaped = tuple(sorted(shapes.items(), key=lambda pair: pair[0]))
+    return LabelSetVersion(name, version, subject, tuple(sorted(pairs)), shaped)
 
 
 @dataclass(frozen=True)
@@ -287,8 +382,27 @@ RESOLUTION_SOURCE_MATCH_V1: Final[LabelSetVersion] = label_set_version(
     {RESOLUTION_SOURCE_MATCH_KEY: ("match", "no_match", "no_named_source")},
 )
 
+# AskNews's own per-article signals, exactly as the provider sent them (M1-368, D63 RQ6). Each key
+# is the provider's field name. They are its claims, not ours: a value here is not a judgement this
+# project makes about a publisher or a country (D53).
+ASKNEWS_SIGNALS_SET: Final = "asknews_signals"
+ASKNEWS_SIGNALS_V1: Final[LabelSetVersion] = label_set_version(
+    ASKNEWS_SIGNALS_SET,
+    1,
+    "document",
+    {},
+    {
+        "bias": "provider_text",
+        "country": "provider_text",
+        "language": "provider_text",
+        "page_rank": "provider_integer",
+        "reporting_voice": "provider_text",
+        "sentiment": "provider_integer",
+    },
+)
+
 LABEL_REGISTRY: Final[LabelRegistry] = build_registry(
-    PUBLISHER_CLASS_V1, RESOLUTION_SOURCE_MATCH_V1
+    ASKNEWS_SIGNALS_V1, PUBLISHER_CLASS_V1, RESOLUTION_SOURCE_MATCH_V1
 )
 
 
@@ -411,8 +525,7 @@ def _verified(
             key, value = row[4], row[5]
             if type(key) is not str or type(value) is not str or key in labels:
                 raise ValueError
-            admitted = entry.values_for(key)
-            if admitted is None or value not in admitted:
+            if not entry.admits(key, value):
                 raise ValueError
             labels[key] = value
     except (ValueError, LabelError):
@@ -460,9 +573,9 @@ def _append(
     if not isinstance(labels, Mapping) or not labels:
         raise LabelError("labels must be a non-empty mapping of key to value")
     for key, value in labels.items():
-        if type(key) is not str or entry.values_for(key) is None:
+        if type(key) is not str or not entry.has_key(key):
             raise LabelError("a label key is not in this label set version's vocabulary")
-        if type(value) is not str or value not in (entry.values_for(key) or ()):
+        if type(value) is not str or not entry.admits(key, value):
             raise LabelError("a label value is not in its key's vocabulary")
     if not isinstance(labeller, Labeller):
         raise LabelError("the labeller is not a Labeller")
