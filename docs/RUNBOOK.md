@@ -672,8 +672,9 @@ now, pass `--full`; `--question-id` always reads its question.
 no longer see it. The run still exits `0`, because no re-run can change it. If the forecast was
 from a real tournament and its resolution was never recorded, you also get one push a day,
 `whiskeyjack: a posted forecast's question is gone`: open the post as the bot account and see
-which it is. If **every** post answers 404, they are reported as `failed:` instead. Check the
-account and `metaculus.base_url` first.
+which it is. A 404 counts as `gone:` only when some other post was read in the same run. With none
+read (every post answered 404, or the rest failed or were skipped), it is reported as `failed:`.
+Check the account and `metaculus.base_url` first.
 
 `kind` is one of five, and only `resolved` can ever be scored — `score_events` refuses a row
 for anything else, whatever wrote it:
