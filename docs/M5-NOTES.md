@@ -1386,3 +1386,7 @@ on the machine shows the lost purchase. The live ledger has the same limit. Only
 would show it.
 
 Checked read-only on 2026-12-30: the operator's real store (19 witnesses, 19 reservations) passes.
+
+### Review
+
+Round 1 (`c67107e`): two blockers, both fixed. Round 2 (`60936eb`): the first closed, the second still open through a symbolic link; fixed. Round 3 (`159c300`): APPROVE, no observations.
