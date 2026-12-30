@@ -19887,3 +19887,12 @@ and nothing may cite it as one: 6.3 was released after these questions opened.
 - the merge commit;
 - the re-enabled series (owner decision 2026-12-30: **$40**, AskNews $10, to 2027-03-01);
 - the first poll's `model_name`.
+
+### Review
+
+Round 1 **APPROVE** on `52fa27d`, no blockers. Two observations, neither blocking:
+- **The in-service bound.** A later smoke run must use eligible scored records with the committed
+  bound. The wrapper used here is not a precedent.
+- **The first smoke response cost more than its tokens explain.** The provider reported $0.1538. At
+  8/40, 7,730 prompt and 1,913 completion tokens come to $0.1384. The cause is not known, and the stored
+  response was not investigated further. It stayed inside the reservation.
