@@ -2037,3 +2037,77 @@ the second standing risk above, which names the same trigger. No backlog row was
 it: no live question is log-scaled, so there is no record to build a fixture from.
 
 This entry and the backlog row's flip to Done are the only change after the approved commit.
+
+## M4-810 — a deleted post does not fail ingestion, and settled posts are read weekly
+
+**What shipped.** `resolution_ingest.py` gains two statuses.
+- `gone`: Metaculus answered 404 for the post. Reported, counted, exit 0.
+- `not_due`: every record of the post is settled and this is not its weekly slot. Counted only.
+
+`ingest-resolutions` gains `--full`, and its last line gains `gone: N  settled, not due: N`.
+`notify` gains the `resolution_post_gone` event. No migration, no config field (one would retire the
+activation) and no unit change.
+
+**The live failure.** Records `01a06885…` (43325) and `01a0673d…` (43332) are September posts in
+`bot-testing-area`. Metaculus deleted both; `GET /api/posts/43323/` and `/43327/` answer
+`404 {"detail":"Post not found"}` (read 2026-12-30). From 2026-12-18 every scheduled run exited 4,
+and because `score` runs only after an ingestion that exited 0, 60 scorable resolutions stood
+unscored. `score` was run by hand on 2026-12-30: 414 records, 0 failed. Runs took 27 minutes on
+2026-12-10 and 39m40s on 2026-12-30; the one at 18:23 on 2026-12-29 hit `TimeoutStartSec`.
+
+### Decision — a 404 needs a witness, and why
+
+M4-801's rule is that a scheduled run cannot fail quietly. A 404 is a fact about one post only if the
+platform was otherwise answering for this account. So `gone` requires that some other post was
+read in the same run. A wrong base URL or a lost account answers 404 to everything, and those runs
+still fail. A single `--question-id` run has no witness, so it fails too.
+
+The status is read from the original `HTTPError` on `__cause__`: the pinned SDK re-raises a new one
+built from a message alone. Confirmed against the live 404 through the real client. No text is read.
+
+### Decision — which gone records alert
+
+Only an attribution loss: a tournament forecast whose resolution was never recorded. One that was
+already resolved lost nothing. `report.TEST_TOURNAMENTS` (D43) records were never going to be
+scored, and the two live ones would otherwise page daily for good.
+
+### Decision — 14 days, then weekly, chosen by post id
+
+- **14 days.** Of 414 resolved live records, three ever received a second observation. The latest
+  change came 7.3 days after the first observation. 14 is about twice that.
+- **Weekly, not never.** M4-801 polls resolved records because the platform can retract or
+  re-resolve. That stays true; the worst case is that a change to a settled record is seen a week
+  late instead of six hours late. Once seen, the record is unsettled and read every run again.
+- **By post id.** `post_id % 28` against the current six-hour slot needs no stored state, and
+  Metaculus numbers a round's posts consecutively, so the load spreads. The property test asserts
+  that any 28 consecutive runs read every post exactly once.
+
+On the live ledger this makes about 140 GETs a run instead of 477: roughly 12 minutes, plus about
+three for the SDK's retries on the two deleted posts.
+
+### Deviation
+
+None.
+
+### Rejected — excluding test-tournament records from ingestion, and why not
+
+It would clear today's two failures and none of tomorrow's: a tournament post can be deleted too.
+
+### Rejected — raising `TimeoutStartSec`, and why not
+
+The run grew by about 60 posts every two weeks. A longer limit is the same failure a month later,
+and past six hours the runs would overlap.
+
+### Deferred (do not read the absence as an omission)
+
+- **`score` still waits for an ingestion that exited 0** (M4-805's decision). A persistent failure
+  of another kind would block scoring again. It would page four times a day, as this one did.
+- **The SDK retries a 404 three times** (96 s measured). Avoiding it means a second read path beside
+  the SDK's (D03).
+
+### Standing risk — not verifiable offline
+
+- A run the machine missed is a slot missed: its settled posts wait one more week. A
+  daylight-saving change moves the local schedule an hour and can do the same once.
+- Metaculus might answer 404, not 403, for a post it made private. That is why the alert says to
+  look.
