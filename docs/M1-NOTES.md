@@ -20160,3 +20160,60 @@ Round 1 **APPROVE** on `52fa27d`, no blockers. Two observations, neither blockin
 - **The first smoke response cost more than its tokens explain.** The provider reported $0.1538. At
   8/40, 7,730 prompt and 1,913 completion tokens come to $0.1384. The cause is not known, and the stored
   response was not investigated further. It stayed inside the reservation.
+
+## M1-379 — refuse a Metaculus id that is not a positive integer
+
+**Reproduced first (AC1), through the pinned SDK's own parser.** A question id of JSON `true` arrived as
+question 1, and the normalizer accepted it. So did `false` (0), `901.0`, `"901"`, `" 901 "`, `0` and
+`-1`, for question and post ids, in single and group posts. Only `null` was refused. A deferred
+question was affected too: the worker writes its id to the ledger, so a date question sent as `true`
+would have been recorded against question 1.
+
+`build_client` now returns `ExactIdClient`, which checks the raw ids of every post before the SDK
+parses it. A bad one is a `QuestionIdentityError` with a constant message.
+
+### Decision — check at the one method both fetches parse a post through, and why
+
+The first version checked what the two public fetches returned. Review round 1 showed that is too late
+twice, and both reproduced. The SDK drops a group's closed members before it returns, so a closed member
+sent as `true` was accepted and written into the snapshot (B1). And `true` beside a real question 1
+failed the SDK's own uniqueness check first, with its `ValueError` (B2).
+
+So the check sits in an override of `_post_json_to_questions_while_handling_groups`. The list fetch
+catches whatever parsing one post raises, logs a warning and drops the post, and a refusal lost there
+would be a question missed in silence. On a page the refusal is noted instead, and `_get_questions_from_api`
+raises it once the page is done. Both names are private to the SDK, so an import-time guard fails if
+either is renamed or takes other parameters, as `_assert_single_post_is_reachable` does.
+
+### Decision — one malformed id refuses the whole fetch, and why
+
+It is what `normalize_questions` already does for a malformed record, a `null` id included. A missing or
+`null` id used to drop the post with only a warning in the list fetch; it is refused now too. The poll
+fails with the error's class name and the worker's alarm goes off. Skipping the one question would need
+a way to record a question whose id is unknown.
+
+### Rejected — checking in `normalize_questions`, and why not
+
+It was built first. A deferral may read identity only, never a content field, and `api_json` is one. The
+existing test that arms every content field caught it, and that guard is worth more than the
+convenience.
+
+### Deviation — `0` and negative ids are refused too
+
+The row names booleans. `_safe_int` already calls a non-positive id a defect, so one rule covers both.
+
+### Deferred (do not read the absence as an omission)
+
+- `questions fetch` replaying a hand-written snapshot is not checked. Snapshots are written from a fetch,
+  which now is.
+- A post fetched after submission with a bad id leaves the record unresolved, as a mismatched id does.
+
+### Standing risk — not verifiable offline
+
+If Metaculus ever sends ids as strings, every poll is refused until this changes. Measured on
+2026-12-30: 2,500 of the 5,560 stored poll snapshots that hold questions, chosen at random, contain
+8,490 questions, and none is refused. Eight are group members; none is a conditional.
+
+### Review
+
+Round 1 (`bc9a31c`): two blockers, both fixed. Round 2 (`e320c6d`): APPROVE. Its one observation, the ids nested inside a conditional, is filed as M1-381.
