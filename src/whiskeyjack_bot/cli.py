@@ -716,6 +716,7 @@ def _run_questions_fetch(args: argparse.Namespace) -> int:
         fetch_open_questions_fixture,
         fetch_open_questions_live,
     )
+    from whiskeyjack_bot.metaculus.client import QuestionIdentityError
     from whiskeyjack_bot.metaculus.snapshots import SnapshotError, save_snapshot
     from whiskeyjack_bot.research.allowlist import AllowlistError
 
@@ -745,7 +746,7 @@ def _run_questions_fetch(args: argparse.Namespace) -> int:
     except MissingCredentialError as exc:
         print(exc)
         return 3
-    except SnapshotError as exc:
+    except (SnapshotError, QuestionIdentityError) as exc:
         print(exc)
         return 2
 

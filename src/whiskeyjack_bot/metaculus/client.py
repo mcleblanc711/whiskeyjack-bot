@@ -49,6 +49,50 @@ if TYPE_CHECKING:  # pragma: no cover - import-time typing only, never at runtim
     from whiskeyjack_bot.submission_live import MetaculusPoster
 
 
+class QuestionIdentityError(Exception):
+    """Metaculus sent an id that is not a positive integer (M1-379). Carries no value."""
+
+
+def require_exact_ids(question: object) -> None:
+    """Refuse a fetched question whose payload carries a post or question id of another type.
+
+    The pinned SDK builds both ids with pydantic's lax integer coercion, so a JSON ``true``
+    arrives as question 1, and nothing on the parsed object can tell. The payload the SDK keeps
+    on it can: group expansion leaves each member's own block under ``question`` too.
+    """
+    payload = getattr(question, "api_json", None)
+    if type(payload) is not dict:
+        raise QuestionIdentityError("a fetched question carries no payload to check its ids by")
+    for block, message in (
+        (payload, "a fetched post's id is not a positive integer"),
+        (payload.get("question"), "a fetched question's id is not a positive integer"),
+    ):
+        value = block.get("id") if type(block) is dict else None
+        if type(value) is not int or value <= 0:
+            raise QuestionIdentityError(message)
+
+
+class ExactIdClient(MetaculusClient):  # type: ignore[misc]
+    """The SDK client, with the raw ids of everything it fetches checked (M1-379).
+
+    The check follows the SDK's public fetch rather than sitting in its parser on purpose. The
+    list fetch catches whatever parsing one post raises, logs a warning and drops the post, so a
+    refusal in there would be a question missed in silence.
+    """
+
+    def get_all_open_questions_from_tournament(self, *args: Any, **kwargs: Any) -> Any:
+        questions = super().get_all_open_questions_from_tournament(*args, **kwargs)
+        for question in questions:
+            require_exact_ids(question)
+        return questions
+
+    def get_question_by_post_id(self, *args: Any, **kwargs: Any) -> Any:
+        fetched = super().get_question_by_post_id(*args, **kwargs)
+        for question in fetched if isinstance(fetched, list) else [fetched]:
+            require_exact_ids(question)
+        return fetched
+
+
 def build_client(config: AppConfig) -> MetaculusClient:
     """Construct the one configured MetaculusClient.
 
@@ -61,7 +105,7 @@ def build_client(config: AppConfig) -> MetaculusClient:
     token = os.environ.get(token_env)
     if not token:
         raise MissingCredentialError(token_env)
-    return MetaculusClient(
+    return ExactIdClient(
         base_url=config.metaculus.base_url,
         timeout=int(config.metaculus.request_timeout_seconds),
         sleep_seconds_between_requests=config.metaculus.request_spacing_seconds,
