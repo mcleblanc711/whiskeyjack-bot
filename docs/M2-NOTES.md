@@ -3657,3 +3657,63 @@ no pending approval moves.
 safe. The reviewer's sandbox had no writable temp directory, so it read but did not rerun the
 filesystem-dependent tests, the posted-artifact positive control among them. They pass in the
 local gate.
+
+## M2-718 — option labels are bounded by what they render to, not by length
+
+**What shipped.** `submission_live._MAX_OPTION_LABEL` (128 characters a label) is replaced by
+`_MAX_LABEL_BYTES` (48 KiB for the whole list), measured by `_rendered_label_bytes` in the
+snapshot's own spelling. Both doors use it: `_require_category_distribution`'s payload check and
+`_read_option_labels`' platform check.
+
+**The live failure (2026-12-28).** Question 47608 (33234, multiple choice) had labels of 125, 185
+and 85 characters. The forecast was generated at 09:00Z and recorded as `01a2bbe1…`. `approve`
+derives the payload and runs `plan_from_payload`, which refused the 185-character label. The
+worker retried the approval on every poll until the question closed at 11:58Z. The journal showed
+`ApprovalError` with `reason: null`, because an `ApprovalError`'s text is not recorded. The refusal
+was reproduced read-only against the live record on 2026-12-30, before any change.
+
+### Decision — a budget over the list, and why
+
+The old constant's comment gave its reason: the snapshot must fit `MAX_BODY_LENGTH` and still
+name its evidence. The quantity that limits is the labels' total rendered size. A length per
+label is a proxy for it, and the proxy was wrong both ways:
+- **It refused what fits.** 47608's three labels render to under 1 KB of a 64 KB envelope.
+- **It accepted what does not.** The arithmetic allowed six bytes a character. With
+  `ensure_ascii=True`, a character outside the Basic Multilingual Plane renders as a surrogate
+  pair, twelve bytes, so 64 labels of 128 emoji passed the bound and rendered to about 98 KB.
+  A confirmed post would then have stored the reduced envelope that names no values.
+
+48 KiB is slightly under the old bound's intended worst case (64 × 128 × 6 plus quoting, about
+49.3 KB), so every other term in the envelope keeps the room it had.
+
+### Deviation
+
+A label set of 64 labels near 128 six-byte characters each was accepted and is now refused (by
+about 200 bytes). AC4 is about how an accepted payload is rendered, which is unchanged. The largest
+label set ever recorded renders to under 1 KB.
+
+### Rejected — raising 128 to a larger per-label number, and why not
+
+Any per-label number large enough for real labels (185 so far) times 64 options times twelve
+bytes exceeds the envelope. It would have moved the hole rather than closed it.
+
+### Rejected — refusing the question before research is bought, and why not
+
+M1-364's preflight refuses a question no reply could answer. Labels past this budget are a limit
+of our own snapshot, and D47 (M1-511) decided that such a limit does not stop a forecast from being
+recorded. With 48 KiB for the list, no published question is near it.
+
+### Deferred (do not read the absence as an omission)
+
+- **The lost forecast.** 47608 is closed; nothing can post it. Its record stays `validated`.
+- **`question_failure` records `reason: null` for an `ApprovalError`.** M1-325 decided which error
+  types may state their text there. This incident shows the cost: the cause took a replay to find.
+  Widening it is a separate decision.
+
+### Standing risk — not verifiable offline
+
+Whether Metaculus bounds option labels itself is unknown. `docs/openapi.yml` states no maximum.
+
+### Review
+
+Round 1 **APPROVE** on `208c65d`, no blockers and no observations.

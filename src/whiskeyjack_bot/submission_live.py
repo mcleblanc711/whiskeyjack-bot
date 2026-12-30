@@ -106,7 +106,7 @@ import json
 import math
 import sqlite3
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -199,26 +199,45 @@ _CATEGORY_SUM_TOLERANCE = 1e-6
 # `tests/unit/test_forecast_multiple_choice.py::test_d47_...`.
 _MAX_CATEGORIES = 64
 
-# The longest option label this module will accept, in characters. Two things rest on it,
-# and the second is why it is a *number* rather than a shrug: a verification snapshot must
-# stay inside `MAX_BODY_LENGTH` while still carrying the evidence its verdict was reached from,
-# because the alternative is `build_verification_snapshot`'s reduced envelope -- which is
-# correct, degrades rather than raises, and names no values at all. A `confirmed` row with
-# no evidence is the exact ledger-integrity failure this package exists to prevent, and it
-# is reachable from provider JSON, so the bound has to make the worst case fit by
-# construction rather than by hoping labels are short.
+# How many bytes a question's option labels may render to, all together (M2-718). Two things
+# rest on it, and the second is why it is a *number* rather than a shrug: a verification
+# snapshot must stay inside `MAX_BODY_LENGTH` while still carrying the evidence its verdict
+# was reached from, because the alternative is `build_verification_snapshot`'s reduced
+# envelope -- which is correct, degrades rather than raises, and names no values at all. A
+# `confirmed` row with no evidence is the exact ledger-integrity failure this package exists
+# to prevent, and it is reachable from provider JSON, so the bound has to make the worst case
+# fit by construction rather than by hoping labels are short.
 #
-# Worst case, with `ensure_ascii=True` rendering one character as six bytes:
-# `_MAX_CATEGORIES` labels at 6 bytes/char plus quoting (~49.2 KB), both value vectors
-# (~3.1 KB), the observed order as indices (~0.3 KB) and the envelope's own keys (~0.4 KB)
-# -- about 53 KB against a 64 KB limit. `tests/unit/test_submission_live.py` pins that
-# arithmetic by rendering a maximal snapshot rather than by restating it here.
+# It is a budget over the whole list, measured as the snapshot renders it
+# (`_rendered_label_bytes`), because that is the quantity the envelope is limited by. Until
+# M2-718 it was 128 *characters per label*, which was wrong in both directions:
 #
-# 128 is generous for a Metaculus option label ("Yes", "Democrat", "More than 5%"). A
-# payload that exceeds it is refused *before* any post, which is visible and actionable; a
+# - It refused what fits. Question 47608 (2026-12-28) carried three labels, the longest 185
+#   characters: under 1 KB rendered. Its forecast was generated, recorded and never posted.
+# - It accepted what does not. The arithmetic allowed six bytes a character, but
+#   `ensure_ascii=True` renders one outside the Basic Multilingual Plane as a surrogate pair,
+#   twelve bytes, so 64 accepted labels could render to about 98 KB.
+#
+# Worst case now: the labels (48 KB), both value vectors (~3.1 KB), the observed order as
+# indices (~0.3 KB) and the envelope's own keys (~0.4 KB) -- about 52 KB against a 64 KB
+# limit. `tests/unit/test_submission_live.py` pins that by rendering a maximal snapshot
+# rather than by restating it here.
+#
+# A payload that exceeds it is refused *before* any post, which is visible and actionable; a
 # platform option list that exceeds it makes the refetch `unreadable`, so the post lands
 # uncertain rather than falsely confirmed. Both directions are safe.
-_MAX_OPTION_LABEL = 128
+_MAX_LABEL_BYTES = 48 * 1024
+
+
+def _rendered_label_bytes(labels: Iterable[str]) -> int:
+    """How many bytes ``labels`` occupy in a rendered snapshot, separators included.
+
+    The same ``ensure_ascii=True`` spelling :func:`_render_snapshot` uses, so the budget
+    measures the thing it bounds. The output is ASCII, so its length is its byte count. Total
+    over every ``str``: a lone surrogate renders as one escape rather than raising.
+    """
+    return sum(len(json.dumps(label, ensure_ascii=True)) + 1 for label in labels)
+
 
 # How many observed values a snapshot renders. `forecast_values` is provider JSON and is
 # bounded nowhere -- `read_my_forecasts` accepts a 50,000-element vector, and rendering one
@@ -751,17 +770,15 @@ def _require_categories(value: object, field: str) -> tuple[tuple[str, float], .
             raise LiveSubmissionError(
                 f"payload.{field} keys must be non-blank option labels (offending key withheld)"
             )
-        if len(label) > _MAX_OPTION_LABEL:
-            # Refused here, before the post, because the cost of accepting it lands after
-            # one: the label is evidence, it is stored twice over in the verification
-            # snapshot, and a snapshot that outgrows `MAX_BODY_LENGTH` degrades to an envelope
-            # naming no values -- a `confirmed` row that cannot show what confirmed it.
-            raise LiveSubmissionError(
-                f"payload.{field} names an option label longer than {_MAX_OPTION_LABEL} "
-                "characters, which no Metaculus option carries and which a verification "
-                "snapshot could not record (offending key withheld)"
-            )
         pairs.append((label, _require_probability(probability, field)))
+    if _rendered_label_bytes(label for label, _ in pairs) > _MAX_LABEL_BYTES:
+        # Refused here, before the post, because the cost of accepting it lands after one: the
+        # labels are evidence, and a snapshot that outgrows `MAX_BODY_LENGTH` degrades to an
+        # envelope naming no values -- a `confirmed` row that cannot show what confirmed it.
+        raise LiveSubmissionError(
+            f"payload.{field} option labels render to more than {_MAX_LABEL_BYTES} bytes "
+            "together, which a verification snapshot could not record (offending keys withheld)"
+        )
     total = math.fsum(probability for _, probability in pairs)
     if abs(total - 1.0) > _CATEGORY_SUM_TOLERANCE:
         raise LiveSubmissionError(
@@ -892,13 +909,13 @@ def _read_option_labels(inner: Mapping[str, object]) -> tuple[str, ...] | None:
     for candidate in raw:
         if type(candidate) is not str or not candidate.strip():
             return None
-        if len(candidate) > _MAX_OPTION_LABEL:
-            # Same bound as the payload's, for the same reason and with a gentler failure:
-            # this makes the refetch `unreadable`, so the post lands uncertain instead of
-            # confirmed-without-evidence. Provider JSON is untrusted and unbounded; the
-            # snapshot is not.
-            return None
         labels.append(candidate)
+    if _rendered_label_bytes(labels) > _MAX_LABEL_BYTES:
+        # Same bound as the payload's, for the same reason and with a gentler failure: this
+        # makes the refetch `unreadable`, so the post lands uncertain instead of
+        # confirmed-without-evidence. Provider JSON is untrusted and unbounded; the snapshot
+        # is not.
+        return None
     if len(set(labels)) != len(labels):
         return None
     return tuple(labels)
@@ -1127,8 +1144,8 @@ def build_verification_snapshot(
     bound was bought by a review round.** :func:`plan_from_payload` bounds only the
     *expected* side (one value for binary, ``expected_cdf_points`` for numeric,
     :data:`_MAX_CATEGORIES` for multiple choice). The *observed* side is provider JSON and
-    is bounded nowhere upstream: label length and count by :data:`_MAX_OPTION_LABEL` and
-    :data:`_MAX_CATEGORIES` (round 3), and the observed vector by
+    is bounded nowhere upstream: label size and count by :data:`_MAX_LABEL_BYTES` and
+    :data:`_MAX_CATEGORIES` (round 3; M2-718), and the observed vector by
     :data:`_MAX_SNAPSHOT_VALUES` (round 4). Do not read those caps as belt-and-braces --
     removing any one of them puts the maximal accepted envelope back over ``MAX_BODY_LENGTH``,
     and a property test fails if you do.

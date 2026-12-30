@@ -19767,6 +19767,270 @@ which is all the evidence shows. The reviewer also reproduced the M1-378 collisi
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
 
+## M1-380 — a comment refused with 429 is posted again
+
+**What shipped.** `tournament.complete_comment` may repeat a comment POST when every attempt so far
+was recorded as HTTP 429. `_comment_refused_unprocessed` reads the history,
+`_repost_refused_comment` checks the platform and posts, and `_post_comment` is the POST and its
+recording, moved out of `complete_comment` unchanged. One new journal kind, `comment_repost`.
+
+**The live failure (2026-12-28).** Question 47615's forecast was confirmed at 12:36Z. Its comment
+POST was answered 429 at 12:37Z (`comment_post_failed`, `http_status: 429`, recorded thanks to
+M1-374). Every poll until 2026-12-30T12:12Z failed and paged. It ended with an
+`acknowledge-comment-absence`, so that forecast has no comment.
+
+### Decision — 429 is evidence, and the only status that is
+
+The standing rule is that an uncertain POST is never repeated. It is unchanged. A 429 says the
+request was not handled, and it is the only status that says so:
+- 408 and 425 also invite a retry, but a proxy can send them after the origin began work.
+- 503 is often sent before the origin sees a request, and often not.
+- Other 4xx refuse the body, so sending the same body again would be refused again.
+
+### Decision — two witnesses, not one
+
+The status could be wrong, so the platform is asked too. Both listings must show no comment carrying
+the marker: the one the poll already took, and a second read with `require_complete` (M1-374). As in
+the acknowledgement, a comment that carries the marker but fails the matcher counts as present. An
+incomplete or failed read stops the repeat.
+
+### Decision — each repeat leaves a witness outside the ledger
+
+The rule reads the ledger's history, and restoring a backup rolls that back. So each repeat first
+writes an operation witness, as a forecast POST does, with a copy in `.posting-guard`.
+`reconcile_restored` imports what the backup lacks, unchanged. More witnesses than `comment_repost`
+rows means an attempt whose outcome is lost, and reposting ends for that record. A process killed
+between the witness and the row also ends it, although nothing was sent: the safe direction.
+
+### Decision — the whole history decides, not the last failure
+
+A timeout followed by a 429 is still uncertain: the 429 says nothing about the first POST. The rule
+is a count. Attempts are the one `comment_intent` plus each `comment_repost`; every one must have a
+`comment_post_failed` with the exact int 429, and no receipt of either kind may exist. The repost
+row is written **before** the POST, so a process killed mid-POST leaves one attempt without an
+outcome, which closes reposting for good.
+
+### Decision — no second `comment_intent`
+
+`acknowledge_comment_absence` requires exactly one intent, and the repost sends that intent's stored
+text, so the bytes and the marker are the same on every attempt. The repost row carries the intent's
+digest.
+
+### Decision — a malformed history is a `StorageFailure`
+
+The journal admits any JSON (012), and this path is the first to read these rows' fields. They are
+checked before anything is recorded or sent. A wrong *status* is not malformed: it is not a 429, and
+closes reposting quietly.
+
+### Deviation
+
+`complete_comment`'s verifying call after a POST now passes `allow_post=False`. Before, an existing
+intent was enough to stop a second POST there; now an intent can lead to one, so the verifying read
+says so itself.
+
+### Rejected — waiting and retrying inside the same poll, and why not
+
+It would hold the worker lock during a rate limit that other questions' posts are also hitting.
+Polls are five minutes apart, which is the backoff.
+
+### Rejected — retrying a forecast POST on 429, and why not
+
+A forecast is the paid, scored write, with its own idempotency reservation and uncertain-outcome
+path (M2-708, M2-711). Nothing in this incident touched it.
+
+### Deferred (do not read the absence as an omission)
+
+- **The first 429 still fails its own poll** and sends one page. The next poll clears it.
+- **`Retry-After` is not read.** The journal records a status and no header.
+
+### Review round 1 — CHANGES REQUESTED on `48ee6d5`, three findings, all reproduced and fixed
+
+- **B1.** Only the second listing was checked, so a marker the first one showed was forgotten. The
+  two decisions above are the fixes for this and B2.
+- **B2.** Reposts left no external witness, so a restored backup could forget a timed-out repeat and
+  post again, or start the count of five again.
+- **B3.** A malformed stored row escaped as `KeyError` or `AttributeError`, in one case after the
+  `comment_repost` row was written.
+
+The new tests failed on `48ee6d5` before the fix. Eight mutants of the fix were run. The one that
+ignored the second listing survived at first, and the either-read test now covers both orders.
+
+### Review round 2 — B1 and B2 closed, B3 still open on `1eec14b`, reproduced and fixed
+
+An intent with an extra field holding `1e999` passed the field checks. That is valid JSON to SQLite and
+infinity to Python, so hashing the intent raised a raw `ValueError`. The intent must now have exactly
+the five fields this module writes, each checked, so nothing unhashable can reach the digest. The
+property test could not have found it: it wrote rows through `append`, which refuses such values. It
+inserts raw JSON now.
+
+A sibling found while fixing: JSON nested 999 deep is valid to SQLite and raises `RecursionError` in
+Python's decoder. Both journal readers in `tournament_state` turn that into `StorageFailure` now, for
+every caller.
+
+### Standing risk — not verifiable offline
+
+That Metaculus's 429 always precedes handling is inferred from what the status means, not measured.
+The listing check exists because of that. The unverified case is a comment created, answered 429,
+and also missing from a complete listing read at least one poll later.
+
+### Review
+
+Rounds 1 (`48ee6d5`) and 2 (`1eec14b`): CHANGES REQUESTED, fixed as described above. Round 3 (`476c818`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
+
+## M1-368 — AskNews's own signals as document labels
+
+**What shipped.** Label set `asknews_signals` v1 with six keys, written by
+`research/asknews_signals.py` from the stored artifacts. `label-documents` back-fills it, and both
+drivers write it after each attempt through `label_checkpointed_runs`. `labels.py` gains keys closed
+by shape. No migration and no config field.
+
+### What the artifacts carry (AC1)
+
+Read 2026-12-30 from all 498 stored AskNews artifacts, 4,305 articles. Every field the row names is
+present on every article, with one type each.
+
+| Field | Type | Present | Distinct values |
+| --- | --- | --- | --- |
+| `language` | text | 4,305 | 29 (`en` 1,831; also `en-US`, `en-us`) |
+| `country` | text | 4,305 | 99 (`Unknown` 987) |
+| `page_rank` | integer | 4,305 | 1,420 (10,000,000 on 429) |
+| `reporting_voice` | text | 4,305 | 10 (`Objective` 3,737) |
+| `sentiment` | integer | 4,305 | 3 (-1, 0, 1) |
+| `bias` | text | 4,305 | 13 (`None` 3,922) |
+
+None is absent. All 4,189 stored AskNews documents match an article by URL and content hash. A
+read-only dry run on the live ledger would write 4,189 labellings: 0 unmatched, 0 missing, 0
+malformed, in 11.5 s.
+
+### Decision — keys closed by shape, and why
+
+M1-615's registry admits listed lower-case tokens. AC2 asks for the provider's values exactly as
+written, and they are neither: `en-US`, `Source Selection`, 1,420 page ranks. Listing them would refuse
+the next value AskNews invents, and lower-casing them is the coercion AC2 forbids. So a key may
+name a shape (`provider_text` or `provider_integer`) instead of a list. The registry stays closed:
+the writer and the reader both refuse any value that is not in the shape's one canonical form.
+
+### Decision — JSON spelling for the provider's values, bare words for ours
+
+`missing` and `malformed` must not be confusable with a provider string that reads the same. A stored
+text value keeps its JSON quotes, so `"missing"` is the provider's and `missing` is ours. AskNews's
+own `"None"` and `"Unknown"` are values it sent, and are kept as values.
+
+### Decision — published digests do not move
+
+`LabelSetVersion.sha256` includes the shapes only when a set has any. The two M1-369 pins are
+unchanged.
+
+### Decision — both writers read the artifact
+
+The live path could have carried the fields from the adapter. Reading the stored artifact in both
+places gives one rule, so a live label and a back-filled one cannot differ, and the adapter and
+its hashes are untouched. A document finds its article by the adapter's own duplicate key (URL and
+content hash), first occurrence kept, as the adapter keeps it. In 6 cases one run holds the same URL
+with different signals; the hash and that order decide.
+
+### Decision — two best-effort passes
+
+`label_checkpointed_runs` runs the M1-369 labels, then these, each under its own deadline. Either can
+fail without stopping the other or the poll.
+
+### Deviation
+
+A blank string is `malformed`, not `missing`: the provider sent something, and it is not a value.
+Text over 200 characters is `malformed` too. No value stored so far is either.
+
+### Rejected — labelling `classification`, `continent` and `provocative` too, and why not
+
+They are present on every article as well, but the row does not name them, and a published set is
+frozen. They stay in the artifacts, so a version 2 can back-fill them if a question needs them.
+
+### Deferred (do not read the absence as an omission)
+
+- **The attribution report does not read these labels.** Using them is RQ6 analysis (D63).
+- **Whether page rank or bias predicts anything** is not claimed here.
+
+### Review round 1 — CHANGES REQUESTED on `552e39b`, three findings, all reproduced and fixed
+
+- **B1.** An artifact was read by its stored path without checking which run it says it belongs to.
+  With one URL and text in two runs, a wrong path would have recorded the other run's signals for
+  good. The reader now takes the expected run, question and provider and refuses any other.
+- **B2.** JSON nested past the decoder's depth escaped as `RecursionError`. The shared artifact reader
+  translates it now, for all its callers.
+- **B3.** The back-fill's recovery path re-queried the ledger outside its error boundary. The second
+  queries are gone: the counts were already known.
+- Found while fixing: on the live path one unreadable artifact stopped the attempt's other runs from
+  being labelled. Every run now has its turn, and the failure is logged after.
+
+The observation about duplicate articles was not taken. If the adapter rejected the first of two
+articles with the same URL and text and kept the second, the first one's signals would be stored. The
+reviewer found no input that does this, and neither did the 4,189 live documents.
+
+### Standing risk — not verifiable offline
+
+- With raw retention off there is no artifact, so there are no signals. Live retention is on.
+- The counts above come from the operator's artifacts, which are not in the repository.
+
+### Review
+
+Round 1 (`552e39b`): CHANGES REQUESTED, three findings, fixed in `e61afb5` as described above. Round 2 (`e61afb5`): APPROVE, no blocking findings. The duplicate-article observation stays open as an unproven edge. The reviewer could not run pytest in its sandbox.
+
+## M1-321 — Packet-local syndication and source baseline
+
+**What shipped.** `experiment/syndication.py` assigns every document of a packet a cluster id
+(`syndication-v1`). The replay runner registers it, so an arm may now use cluster subsets, cluster
+removal and `collapse_syndication`. `experiment/source_baseline.py` is a read-only census of the
+replay-eligible packets. The rule, the counts on the live ledger and the command are in
+[SOURCE-BASELINE.md](SOURCE-BASELINE.md). Nothing outside `experiment/` changed.
+
+### Decision — connected components over hash or long title, and why
+
+Two documents join when their content digests are equal, or when their titles are equal after case
+folding and whitespace collapse and are at least 40 characters long. "Same story" has to be
+transitive for a partition to exist, so clusters are the connected components. The lowest numbered
+source id names each one, which makes the result independent of document order.
+
+A digest alone misses most of it: 49 of the 94 packets with a repeat have only a title match. The 40
+characters keep generic short titles from joining unrelated documents. It is a heuristic, and the
+census counts the groups it could have joined wrongly.
+
+### Decision — the census uses the replay gate, not its own query
+
+It reads the same selection and the same fidelity checks as an A0 dry run, so its counts describe
+the packets an arm would replay. The eligible fingerprint in the document says which ones.
+
+### Deviation
+
+- The figures were first taken on 2026-12-15 (328 eligible) and retaken on 2026-12-30 (387). The
+  December 15 figures were reproduced exactly, fingerprint included, by limiting the ledger to
+  resolutions observed by 2026-12-13T12:50Z.
+- The title-group counts were first produced by a check that was not kept. The census prints them now.
+
+### Rejected — fuzzy title or text similarity, and why not
+
+It would need a threshold tuned on the same packets the experiment measures, and it is not
+transitive. A rewrite that escapes both rules is a stated limit instead.
+
+### Deferred (do not read the absence as an omission)
+
+- **Showing clusters to the forecaster** waits for the RQ5 result (AC5, D63).
+- **The live worker and the attribution report** do not use clusters.
+- **A4 is not specified or run.** It needs a priced arm and an owner decision, after the nine widest
+  title groups are read.
+
+### Review round 1 — CHANGES REQUESTED on `cade708`, one finding, reproduced and fixed
+
+**B1.** A `publisher_class` label written by a model, which the labels writer accepts and the report
+refuses, left `census()` as `ReportError`. It is an `ExperimentError` with a constant message now. The
+command's own handler already hid it; the function's boundary did not.
+
+### Standing risk — not verifiable offline
+
+The census needs the operator's ledger and artifacts, which are not in the repository.
+
+### Review
+
+Round 1 (`cade708`): CHANGES REQUESTED, one finding, fixed in `a21e149` as described above. Round 2 (`a21e149`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
+
 ## M1-414 — the tournament forecaster on GPT-6.3 Astra
 
 **What shipped.**

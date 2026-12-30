@@ -56,7 +56,7 @@ from contextlib import nullcontext
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeVar
 
 from whiskeyjack_bot.forecast.record import ForecastRecordError
 from whiskeyjack_bot.forecast.store import read_forecast_record
@@ -345,7 +345,11 @@ def label_new_documents(
     See :func:`label_run_documents`, which the worker calls; this takes document ids.
     """
     return _best_effort(
-        conn, lambda: _stored_items(conn, document_ids), question, registry_path, timeout_seconds
+        conn,
+        lambda: _label_with_question(
+            conn, _stored_items(conn, document_ids), question, registry_path
+        ),
+        timeout_seconds,
     )
 
 
@@ -375,9 +379,9 @@ def label_run_documents(
     """
     return _best_effort(
         conn,
-        lambda: _stored_items(conn, _run_document_ids(conn, run_ids)),
-        question,
-        registry_path,
+        lambda: _label_with_question(
+            conn, _stored_items(conn, _run_document_ids(conn, run_ids)), question, registry_path
+        ),
         timeout_seconds,
     )
 
@@ -387,9 +391,14 @@ def label_checkpointed_runs(
     question: CanonicalQuestion,
     now: datetime,
     *,
+    artifact_root: Path,
     registry_path: Path | str = DEFAULT_REGISTRY_PATH,
 ) -> LabellingCounts | None:
     """Label the documents of the runs this attempt's checkpoints name. **Never raises.**
+
+    Two passes, each best-effort on its own: this module's two sets, then AskNews's own signals
+    from the run's stored artifact under ``artifact_root`` (M1-368). One failing does not stop
+    the other. The counts returned are the first pass's.
 
     The runs are the ones named by the ``research_checkpoint`` and ``local_lens_checkpoint``
     events whose ``at`` is this attempt's ``now``, the rule the lens uses to decide that an
@@ -420,16 +429,34 @@ def label_checkpointed_runs(
         return None
     if not run_ids:
         return None
-    return label_run_documents(conn, sorted(run_ids), question, registry_path=registry_path)
+    counts = label_run_documents(conn, sorted(run_ids), question, registry_path=registry_path)
+    from whiskeyjack_bot.research.asknews_signals import label_runs
+
+    _best_effort(
+        conn, lambda: label_runs(conn, artifact_root, sorted(run_ids)), LABEL_TIMEOUT_SECONDS
+    )
+    return counts
+
+
+def _label_with_question(
+    conn: sqlite3.Connection,
+    stored: Sequence[tuple[str, str, int | None]],
+    question: CanonicalQuestion,
+    registry_path: Path | str,
+) -> LabellingCounts:
+    registry = load_registry(registry_path)
+    domains = source_domains(question)
+    items = [LabellingItem(document_id, url, domains) for document_id, url, _ in stored]
+    return label_documents(conn, items, registry)
+
+
+_Result = TypeVar("_Result")
 
 
 def _best_effort(
-    conn: sqlite3.Connection,
-    read_items: Callable[[], list[tuple[str, str, int | None]]],
-    question: CanonicalQuestion,
-    registry_path: Path | str,
-    timeout_seconds: float,
-) -> LabellingCounts | None:
+    conn: sqlite3.Connection, work: Callable[[], _Result], timeout_seconds: float
+) -> _Result | None:
+    """Run ``work`` under its own deadline; on any failure log one line and return ``None``."""
     own_transaction = False
     try:
         if signal.getitimer(signal.ITIMER_REAL)[0] > 0:
@@ -439,12 +466,7 @@ def _best_effort(
             raise DocumentLabellingError("the connection is already inside a transaction")
         own_transaction = True
         with phase_timeout(timeout_seconds):
-            registry = load_registry(registry_path)
-            domains = source_domains(question)
-            items = [
-                LabellingItem(document_id, url, domains) for document_id, url, _ in read_items()
-            ]
-            return label_documents(conn, items, registry)
+            return work()
     except (Exception, _PhaseExpired) as exc:  # noqa: BLE001 -- deliberate: see the docstring
         # Review round 2, finding 1. ``transaction`` runs BEGIN before its ``try`` and COMMIT
         # after it, so a deadline landing at either edge leaves the transaction open, and the

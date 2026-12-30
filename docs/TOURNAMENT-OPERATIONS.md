@@ -140,6 +140,13 @@ replaced and the HTTP status code when there was one. `comment_receipt_missing` 
 response without an integer comment id as `not_object`, `no_id` or `id_not_int`. Neither
 carries the exception text, the response body or the comment.
 
+A comment POST answered with **HTTP 429** is the one failure that is not uncertain: Metaculus
+turned the request away before handling it. The next poll posts it again (M1-380), up to five
+times, one a poll, and records a `comment_repost` first. It does so only while every attempt so
+far was a 429 and a complete listing shows no comment carrying the marker. One timeout, 5xx or
+unrecorded attempt in the history ends it, and so does restoring a backup taken before a repeat. After the fifth repeat the record stays unresolved and
+the section below applies. Forecast POSTs are never repeated.
+
 ### Acknowledging a comment confirmed absent
 
 The one separately reviewed repair that exists (M1-374) covers a single case: the forecast is

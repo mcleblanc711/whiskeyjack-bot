@@ -74,6 +74,7 @@ TABLES = ("document_labels", "question_labels")
 # adds its pin here in the same change; after that, an edit to the version's vocabulary fails
 # this table, which is the point.
 PUBLISHED: dict[tuple[str, int], str] = {
+    ("asknews_signals", 1): "d6cb3f7db9b8b4ed73c4e42b10f43cfcf3d1c2029fb2d8c9d12a0351e3c8c259",
     ("publisher_class", 1): "8ebbd6efbe5f27566f98e508158104e604b5d5c725a4cda78da2c5ca341eb9e6",
     ("resolution_source_match", 1): (
         "a0a3c381db25b3dd233b625cb426fe2b15587cc59c0ce8365dc307a772b198cc"
@@ -860,12 +861,13 @@ def test_every_published_set_version_is_pinned_and_none_has_changed() -> None:
     } == PUBLISHED
 
 
-def test_the_production_registry_holds_exactly_the_m1_369_sets() -> None:
-    """M1-615 shipped it empty on purpose; M1-369 is the first labeller to register a set.
+def test_the_production_registry_holds_exactly_the_registered_sets() -> None:
+    """M1-615 shipped it empty on purpose; M1-369 registered two sets and M1-368 one.
 
     The pin moved deliberately: a set added here without a labeller, or one dropped, fails.
     """
     assert [(entry.name, entry.version, entry.subject) for entry in LABEL_REGISTRY.entries] == [
+        ("asknews_signals", 1, "document"),
         ("publisher_class", 1, "document"),
         ("resolution_source_match", 1, "document"),
     ]

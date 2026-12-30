@@ -108,7 +108,9 @@ D63): under one label set at one vocabulary version, one key and its value. Each
 sidecar, not a column, for 019's reason: a new `ResearchDocument` field would move every stored
 packet hash. The vocabulary (which sets, versions, keys and values exist) is the closed registry
 `labels.py:LABEL_REGISTRY`, enforced by the writer and re-checked by the reader, never by the
-trigger, so a new label set needs no migration. Written only by
+trigger, so a new label set needs no migration. A key lists its values, or (M1-368, set
+`asknews_signals`) is closed by shape: the provider's value in canonical JSON (`"en-US"` with its
+quotes, `-1`), or the bare word `missing` or `malformed`. Written only by
 `labels.py:append_document_labels`; read by `labels.py:read_document_labels`, which returns
 the latest labelling (highest version, then latest `created_at_utc`, then highest
 `labelling_id`) or a named version. The trigger checks every shape the reader checks (blank is
@@ -531,7 +533,7 @@ scoped to a record id, whose `code` is `named_source_absent` (M1-327) or `eviden
 `retrieval_completed`, `model_started`, `model_completed`, `model_response`,
 `cost_reserved`, `cost_settled`, `cost_settled_id`, `cost_corrected`, `cost_corrected_id`,
 `forecast_intent`, `forecast_confirmed`, `comment_intent`, `comment_receipt`,
-`comment_confirmed`, `comment_post_failed`, `comment_receipt_missing`,
+`comment_confirmed`, `comment_post_failed`, `comment_receipt_missing`, `comment_repost` (M1-380),
 `comment_absence_acknowledged` (M1-374), `evidence_gap`, `restored_question_hold`,
 `restored_spending_hold`, `restore_reconciled`.
 
