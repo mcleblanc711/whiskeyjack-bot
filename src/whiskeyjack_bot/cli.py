@@ -196,6 +196,11 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument(
         "--question-id", type=int, help="restrict to the forecast records of one question"
     )
+    ingest.add_argument(
+        "--full",
+        action="store_true",
+        help="also refetch every settled post, instead of each one once a week",
+    )
 
     label_documents = subparsers.add_parser(
         "label-documents",
@@ -1183,8 +1188,10 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
     from whiskeyjack_bot.resolution_ingest import (
         ResolutionIngestError,
         ingest_resolutions,
+        notify_gone,
         notify_withheld,
         sdk_post_fetcher,
+        unresolved_gone_records,
         withheld_records,
     )
 
@@ -1209,25 +1216,35 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
             return EXIT_ENV_MISSING
         try:
             results = ingest_resolutions(
-                connection, sdk_post_fetcher(client), question_id=args.question_id
+                connection,
+                sdk_post_fetcher(client),
+                question_id=args.question_id,
+                full=args.full,
             )
             withheld = withheld_records(connection, results)
+            lost = unresolved_gone_records(connection, results)
         except ResolutionIngestError as exc:
             print(f"refused: {exc}")
             return EXIT_REFUSED
         # M4-807. `emit` absorbs every failure, so the exit code below is decided by the
         # results alone. The notifier is built only when there is something to send, after
         # the ledger work is done.
-        if withheld:
+        if withheld or lost:
             with notifier_context(build_notifier(config)):
                 notify_withheld(withheld)
-        failed = 0
+                notify_gone(lost)
+        failed = gone = not_due = 0
         for result in results:
-            if result.status == "failed":
-                failed += 1
+            if result.status == "not_due":
+                # Counted, not listed: it is most of the ledger on every run (M4-810).
+                not_due += 1
+                continue
+            if result.status in ("failed", "gone"):
+                failed += result.status == "failed"
+                gone += result.status == "gone"
                 print(
-                    f"question {result.question_id}  record {result.record_id}  failed: "
-                    f"{result.detail}"
+                    f"question {result.question_id}  record {result.record_id}  "
+                    f"{result.status}: {result.detail}"
                 )
                 continue
             kind = "-" if result.kind is None else result.kind
@@ -1237,7 +1254,10 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
                 f"question {result.question_id}  record {result.record_id}  "
                 f"{result.status}  kind {kind}  scorable {scorable}{moved}"
             )
-        print(f"records: {len(results)}  failed: {failed}  withheld: {len(withheld)}")
+        print(
+            f"records: {len(results)}  failed: {failed}  withheld: {len(withheld)}  "
+            f"gone: {gone}  settled, not due: {not_due}"
+        )
         return EXIT_REFUSED if failed else EXIT_OK
     finally:
         connection.close()
