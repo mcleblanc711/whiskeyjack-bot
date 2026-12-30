@@ -18855,13 +18855,20 @@ per token) at $8/M, so its input term is about 3× the billed one. No change.
   "as filed".
 - AC6 (re-enable and first poll) remains a deploy step.
 
-### Live switch
+### Live switch — 2026-12-05 (filled in 2026-12-12, on M1-414's branch)
 
-*To be filled in at deploy:*
-- the backup path;
-- the merge commit;
-- the re-enabled activation (owner decision 2026-12-05: **$40**);
-- the first poll's `model_name`.
+- Backup `~/whiskeyjack-backups/whiskeyjack_bot.pre-m1-412.2026-12-05.sqlite3`: integrity ok,
+  schema 22, 359 records.
+- Merge `ea0b90c`, after the 12:35 CST poll.
+- `tournament enable` created policy `d68cec05…` and a new series `2f882ffe…`: $40 ceiling,
+  AskNews $10 (owner decision). The old series had $6.92 left.
+- The 12:40 poll succeeded with `series follow: rebound` to 33204. On 2026-12-11 at 14:20 CST the
+  series follow moved on to 33228.
+- **First live forecast on GPT-6.2 Astra (AC6):** question 47319, 2026-12-14T01:31Z, project 33228,
+  `model_name` `openrouter/openai/gpt-6.2-astra`.
+- **Live since (read 2026-12-30):** 120 forecasts over 33228 and 33234. Every response finished
+  with `stop`, and the longest was 2,302 of 6,000 completion tokens, so the length risk above did
+  not appear. Mean cost was $0.137 a forecast, against GPT-6 Astra's $0.202.
 
 ## M1-375 — `append_forecast_version` refuses an id the ledger cannot store, before any SQL
 
@@ -19759,3 +19766,133 @@ decision heading said the bounds hold "for every seed". They held across the 30 
 which is all the evidence shows. The reviewer also reproduced the M1-378 collision
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
+
+## M1-414 — the tournament forecaster on GPT-6.3 Astra
+
+**What shipped.**
+- `forecast/priced.py` registers `openrouter/openai/gpt-6.3-astra` as
+  `PricedModel("openai/gpt-6.3-astra", 8, 40)`.
+- It records the model's in-service instant as `2026-12-12T00:00Z`.
+- `config/tournament.yaml` names it, and the README's model paragraph says so.
+
+M1-408's mechanism needed no change, as with M1-412: the ID, `max_price` and the reservation all
+come from the one registry entry.
+
+### Decision — a straight swap, and what it costs
+
+The owner decided on 2026-12-12, when GPT-6.2 Astra had no live forecast, and confirmed on
+2026-12-30, when that was no longer true. This branch waited unmerged in between, and MiniBench
+opened two rounds (33228 on 2026-12-14, 33234 on 2026-12-28). GPT-6.2 Astra wrote 120 forecasts, 59 of
+them scored on 2026-12-30.
+
+So the switch does have a cost: **the live GPT-6.2 sample stops at 120 forecasts.** The owner was
+told that, and that the price is the same, and chose to switch.
+- No live paired arm runs beside it, as with M1-412.
+- A replay arm on 6.3 is confined by D62 to questions opened after 2026-12-12, which is these two
+  rounds. The harness can therefore compare 6.3 with 6.2 on the 6.2 records after the fact.
+
+### Decision — 8/40, read from the listing on 2026-12-12
+
+OpenRouter's `/api/v1/models/openai/gpt-6.3-astra/endpoints` lists these endpoints:
+
+| Endpoint | Price per M tokens (in/out) |
+| --- | --- |
+| OpenAI | 8/40 |
+| Amazon Bedrock (global) | 8/40 |
+| OpenAI `fast` | 16/80 |
+
+Every endpoint supports `reasoning` and allows up to 128,000 completion tokens. A `max_price` of
+8/40 excludes the `fast` tier, the same choice M1-408 and M1-412 made.
+
+**The reservation equals GPT-6.2 Astra's exactly.** The prices are the same, and
+`gpt-6.3-astra` is the same length as `gpt-6.2-astra`, so for the same messages the canonical
+body is the same length. The two bodies differ only in the `model` value. Three tests hold
+this:
+- a property over hostile messages;
+- the real reservation path in `test_tournament.py`;
+- a body-key comparison in `test_experiment_seams.py`.
+
+AC1 is written as an equality for that reason. M1-412's AC stated a ratio the byte-bound
+estimator could not meet, so this one states what the estimator actually computes.
+
+### Decision — in service from the end of the listing's `created` day
+
+The listing's `created` stamp is `2026-12-11T13:42:30Z`. The bound is the end of that day,
+`2026-12-12T00:00Z`, by the same rule as 6-Astra and 6.2.
+
+### Deviation
+
+None.
+
+### Rejected — the `~openai/gpt-astra-latest` alias, and why not
+
+OpenRouter lists an alias that follows the newest Astra. It would have made this item, and
+M1-412, unnecessary. A record must name the exact model that wrote it, and a reservation must be
+computed from known prices. An alias moves under the ledger without a commit, so a stored
+`model_name` would stop identifying the model, and its price could change with no review.
+
+### Rejected — retiring GPT-6.2 Astra from the registry
+
+The M1-412 smoke arm's three records name it, and the experiment store rebuilds a stored arm's
+request from its registered entry. Removing it costs replayability and buys nothing: an
+unconfigured registry entry is never called live. Its pinned digest and reservation literals did
+not move.
+
+### Deferred (do not read the absence as an omission)
+
+- **M5-810 (GPT-6 Astra beside 6.2) stands as filed.** Its corpus, questions opened after
+  2026-11-18, now holds the 120 forecasts GPT-6.2 Astra wrote. Its gate is 60 scored questions.
+  Adding a 6.3 arm to it is an owner decision, for when that item comes up.
+
+### Standing risk — not verifiable offline
+
+- **Fewer routes.** 6.3 lists two base endpoints at 8/40 (OpenAI, Bedrock), where 6.2 listed
+  four. An outage of both gives `ModelOutcomeUnknown`, the existing explicit failure. It is not
+  a silent fallback to a pricier tier.
+- **Reasoning length against `MAX_OUTPUT_TOKENS`** (6,000). The smoke run below measures three
+  responses; the first live polls measure more.
+- **The BYOK upstream** must be entitled to 6.3. The smoke run checks `is_byok`.
+
+### Smoke run before merge (owner-approved, 2026-12-30)
+
+The same three records as M1-412's smoke run: 46877 (numeric), 46878 (discrete), 46879 (numeric).
+
+**One guard was relaxed for this run only.** D62 refuses 6.3 on these records, because they opened
+before it was in service, and no scored question opened after 2026-12-12 existed when the script
+was written (2026-12-12). By the day it ran, 33228's had been scored, so the relaxation was
+avoidable; the prepared script was run as written. It used a wrapper that set 6.3's in-service bound to 6.2's inside one process,
+with its own store (`data/experiments/smoke-m1-414/`, never `arms.sqlite3`). The committed bound is
+unchanged. The run checks routing, parsing, billing and length. It is **not** a measurement of skill,
+and nothing may cite it as one: 6.3 was released after these questions opened.
+
+- Arm `1fefd5d2…`, run `39be7372…`, ceiling $2. Dry run first: 3 selected, 3 passed the fidelity
+  gate, $0 spent.
+- The live ledger was opened read-only and nothing was posted.
+
+| Completion tokens | Reasoning tokens | Prompt tokens | `finish_reason` | Upstream cost (USD) |
+| --- | --- | --- | --- | --- |
+| 1,913 | 402 | 7,730 | `stop` | 0.1538 |
+| 1,916 | 492 | 8,546 | `stop` | 0.1406 |
+| 1,732 | 206 | 7,055 | `stop` | 0.1183 |
+
+- 3 forecasts, 0 generation failures, **$0.413** (412,668 µUSD).
+- Every response reported `openai/gpt-6.3-astra`, was sent at `high` effort and was billed
+  `is_byok: true`, so the owner's upstream key serves 6.3 and that standing risk is closed.
+- The longest completion was 1,916 of 6,000 tokens.
+
+### Live switch
+
+*To be filled in at deploy:*
+- the backup path;
+- the merge commit;
+- the re-enabled series (owner decision 2026-12-30: **$40**, AskNews $10, to 2027-03-01);
+- the first poll's `model_name`.
+
+### Review
+
+Round 1 **APPROVE** on `52fa27d`, no blockers. Two observations, neither blocking:
+- **The in-service bound.** A later smoke run must use eligible scored records with the committed
+  bound. The wrapper used here is not a precedent.
+- **The first smoke response cost more than its tokens explain.** The provider reported $0.1538. At
+  8/40, 7,730 prompt and 1,913 completion tokens come to $0.1384. The cause is not known, and the stored
+  response was not investigated further. It stayed inside the reservation.

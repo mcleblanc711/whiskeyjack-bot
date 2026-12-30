@@ -89,6 +89,10 @@ PINNED_DIGESTS = {
     "openrouter/openai/gpt-6.2-astra": (
         "3d51fc2d8599edc727eafbbc3066d9caa4b563301aee7ff6a974f17ea931dfc1"
     ),
+    # M1-414: pinned when GPT-6.3 Astra was registered. The three above did not move with it.
+    "openrouter/openai/gpt-6.3-astra": (
+        "ca87e5598caf67bb8cdc2abbfec7fa8a2285c9a70ea2dc5724b288fa4586f82e"
+    ),
 }
 
 
@@ -111,13 +115,22 @@ def test_sols_registered_prices_render_as_integers() -> None:
     assert rendered == '{"completion": 30, "prompt": 5}'
 
 
-def test_gpt_6_2_astra_pins_its_id_and_integer_prices() -> None:
-    """M1-412: 8/40 renders as ints, like M1-408's entries, and excludes the 16/80 and 24/120
-    tiers by being the ceiling OpenRouter may route at."""
-    body = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-6.2-astra"])
-    assert body["model"] == "openai/gpt-6.2-astra"
+@pytest.mark.parametrize("version", ["6.2", "6.3"])
+def test_gpt_6_2_and_6_3_astra_pin_their_id_and_integer_prices(version: str) -> None:
+    """M1-412 / M1-414: 8/40 renders as ints, like M1-408's entries, and excludes the 16/80 and
+    24/120 tiers by being the ceiling OpenRouter may route at."""
+    body = build_request(PINNED_MESSAGES, PRICED_MODELS[f"openrouter/openai/gpt-{version}-astra"])
+    assert body["model"] == f"openai/gpt-{version}-astra"
     rendered = json.dumps(body["provider"]["max_price"], sort_keys=True)
     assert rendered == '{"completion": 40, "prompt": 8}'
+
+
+def test_gpt_6_3_astras_body_differs_from_6_2s_only_in_the_model_id() -> None:
+    """M1-414 AC1: the same prices and an ID of the same length, so nothing else may differ."""
+    old = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-6.2-astra"])
+    new = build_request(PINNED_MESSAGES, PRICED_MODELS["openrouter/openai/gpt-6.3-astra"])
+    assert {key for key in old if old[key] != new[key]} == {"model"}
+    assert old.keys() == new.keys()
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
@@ -153,11 +166,12 @@ def test_the_priced_client_sends_the_live_effort_unless_told_otherwise(
 
 
 def test_the_in_service_instants_are_exactly_the_recorded_ones() -> None:
-    """Astra from M1-408's listing read; GPT-6.2 Astra (M1-412) from the end of its listing's
-    `created` day. Sol stays absent, so a Sol arm is still refused for every question."""
+    """Astra from M1-408's listing read; GPT-6.2 Astra (M1-412) and GPT-6.3 Astra (M1-414) from
+    the end of each listing's `created` day. Sol stays absent, so a Sol arm is still refused for every question."""
     assert MODEL_IN_SERVICE == {
         "openrouter/openai/gpt-6-astra": datetime(2026, 9, 11, tzinfo=timezone.utc),
         "openrouter/openai/gpt-6.2-astra": datetime(2026, 11, 18, tzinfo=timezone.utc),
+        "openrouter/openai/gpt-6.3-astra": datetime(2026, 12, 12, tzinfo=timezone.utc),
     }
     assert set(MODEL_IN_SERVICE) <= set(PRICED_MODELS)
 

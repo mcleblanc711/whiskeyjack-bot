@@ -886,6 +886,21 @@ def test_gpt_6_2_astra_holds_four_fifths_of_astra_plus_its_extra_byte(
     assert newer < astra
 
 
+def test_gpt_6_3_astra_holds_exactly_what_gpt_6_2_astra_does(case: Any, monkeypatch: Any) -> None:
+    """M1-414 AC1 on the real reservation path: the same prices and a body of the same length,
+    so the same hold to the microdollar, sent under its own ID."""
+    conn, config, *_ = case
+    sent = _fake_openrouter(monkeypatch, config)
+    older = _held_for_one_unpriced_call(
+        conn, _with_model(config, "openrouter/openai/gpt-6.2-astra"), "42:astra-6.2"
+    )
+    newer = _held_for_one_unpriced_call(
+        conn, _with_model(config, "openrouter/openai/gpt-6.3-astra"), "42:astra-6.3"
+    )
+    assert [body["model"] for body in sent] == ["openai/gpt-6.2-astra", "openai/gpt-6.3-astra"]
+    assert newer == older
+
+
 def test_the_activation_ceiling_is_eighty_dollars_exactly(case: Any) -> None:
     """M1-408 raised the Launch maximum to $40 for the Astra switch; M1-354 raises it to $80
     under D51, the owner's approval with the funding grant (2026-09-27).

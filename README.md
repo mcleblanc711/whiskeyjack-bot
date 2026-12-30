@@ -61,12 +61,12 @@ minutes of closing. `run-once --question-id ID` restricts new work to one subque
 rehearsal; pending external operations are still reconciled. Use a separate testing profile
 and ledger for project **32977**. A testing activation cannot authorize production records.
 
-The tournament model is `openrouter/openai/gpt-6.2-astra` (M1-412; GPT-6 Astra, M1-408,
-before 2026-12-05), **high** reasoning effort (M1-367, D59), up to 6,000 output tokens, a
-120-second request timeout, and at most two invocations including repair. Temperature is
-omitted. Routing requires support for the parameters and caps input/output prices at
+The tournament model is `openrouter/openai/gpt-6.3-astra` (M1-414; GPT-6.2 Astra, M1-412,
+from 2026-12-05; GPT-6 Astra, M1-408, before that), **high** reasoning effort (M1-367, D59),
+up to 6,000 output tokens, a 120-second request timeout, and at most two invocations including
+repair. Temperature is omitted. Routing requires support for the parameters and caps input/output prices at
 US$8/US$40 per million tokens; unavailability fails explicitly. See the
-[OpenRouter model listing](https://openrouter.ai/openai/gpt-6.2-astra).
+[OpenRouter model listing](https://openrouter.ai/openai/gpt-6.3-astra).
 
 Spending is bounded by the activation's series ceiling, with a separate AskNews sub-cap
 (M1-355), enforced through durable reservations before tournament research and model calls.

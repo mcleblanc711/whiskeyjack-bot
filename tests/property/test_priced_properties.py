@@ -28,6 +28,7 @@ from strategies import HOSTILE_TEXT  # type: ignore[import-not-found]
 SOL = PRICED_MODELS["openrouter/openai/gpt-5.6-sol"]
 ASTRA = PRICED_MODELS["openrouter/openai/gpt-6-astra"]
 ASTRA_6_2 = PRICED_MODELS["openrouter/openai/gpt-6.2-astra"]
+ASTRA_6_3 = PRICED_MODELS["openrouter/openai/gpt-6.3-astra"]
 
 MESSAGES = st.lists(
     st.fixed_dictionaries({"role": st.sampled_from(["system", "user"]), "content": HOSTILE_TEXT}),
@@ -98,6 +99,16 @@ def test_gpt_6_2_astra_reserves_four_fifths_of_astra_for_the_same_messages(
     assert extra == 1
     assert math.isclose(newer, 0.8 * astra + extra * 8 / 1_000_000, rel_tol=1e-12)
     assert newer < astra
+
+
+@given(messages=MESSAGES)
+def test_gpt_6_3_astra_reserves_exactly_what_gpt_6_2_astra_does(messages: list[Any]) -> None:
+    """M1-414 AC1: the same 8/40 prices and an ID of the same length, so the canonical bodies are
+    the same length and the byte-bound estimate is equal, not merely close."""
+    older = build_request(messages, ASTRA_6_2)
+    newer = build_request(messages, ASTRA_6_3)
+    assert len(canonical(newer).encode()) == len(canonical(older).encode())
+    assert reservation_estimate_usd(newer, ASTRA_6_3) == reservation_estimate_usd(older, ASTRA_6_2)
 
 
 @given(messages=MESSAGES)
