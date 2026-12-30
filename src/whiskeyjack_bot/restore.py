@@ -20,6 +20,7 @@ from whiskeyjack_bot.tournament_state import (
     guard_root,
     storage_transaction,
     utcnow,
+    witness_files,
 )
 
 
@@ -37,7 +38,7 @@ def reconcile_restored(conn: sqlite3.Connection, config: AppConfig, poster: Any)
         active = events(conn, "activation", "account")
         if not active or active[-1]["account_id"] != account:
             raise TournamentError("restored storage account could not be verified")
-        guards = sorted(guard_root(conn).glob("*.json"))
+        guards = witness_files(guard_root(conn))
         witnesses = conn.execute(
             "SELECT count(*) FROM tournament_events WHERE kind='witness'"
         ).fetchone()[0]

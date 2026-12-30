@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -29,6 +31,7 @@ from whiskeyjack_bot import cli
 from whiskeyjack_bot.experiment import fidelity, runner
 from whiskeyjack_bot.experiment.arm_store import (
     EXPERIMENT_STORE_SCHEMA_VERSION,
+    OWNER_FILE,
     open_store,
     read_arm_samples,
     store_lock,
@@ -274,6 +277,253 @@ def test_a_concurrent_run_is_refused_by_the_store_lock(
 ) -> None:
     with store_lock(_store(tmp_path)), pytest.raises(ExperimentError, match="lock"):
         _run(case, live, tmp_path, monkeypatch)
+
+
+def _checkpointed(store: Path) -> bytes:
+    """The store's whole content as one file, as a backup would hold it."""
+    conn = sqlite3.connect(store)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    return store.read_bytes()
+
+
+def _replace_database(store: Path, content: bytes | None) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        store.with_name(store.name + suffix).unlink(missing_ok=True)
+    if content is not None:
+        store.write_bytes(content)
+
+
+def _refused(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    **overrides: Any,
+) -> None:
+    """A run is refused with the path, before a call and before the store is written."""
+    store = _store(tmp_path)
+    before = _checkpointed(store) if store.exists() else None
+    endpoint = OpenRouter(reply_for(case.question))
+    with pytest.raises(ExperimentError) as caught:
+        _run(case, live, tmp_path, monkeypatch, endpoint=endpoint, **overrides)
+    assert str(store) in str(caught.value) and "witnesses" in str(caught.value)
+    assert caught.value.__context__ is None or caught.value.__suppress_context__
+    assert endpoint.posts == 0
+    if before is not None:
+        assert _checkpointed(store) == before, "a refused run records nothing"
+
+
+@pytest.mark.parametrize("lost", ["database", "database_and_files", "whole_database"])
+def test_a_store_restored_from_an_older_copy_buys_nothing(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+) -> None:
+    """M5-808, AC1. The restored journal has forgotten a purchase its witnesses still show."""
+    pricey = OpenRouter(reply_for(case.question), cost=0.9)
+    first, store, _ = _run(
+        case, live, tmp_path, monkeypatch, endpoint=pricey, ceiling_usd=1, samples=2
+    )
+    assert first.stop_reason == "ceiling" and first.forecasts == 1
+    files = store_files_dir(store)
+    backup = _checkpointed(store)
+    shutil.copytree(files, tmp_path / "files-backup")
+    # AC3: an unrestored store is bought from again, under a raised ceiling.
+    second, _, more = _run(case, live, tmp_path, monkeypatch, ceiling_usd=5, samples=2)
+    assert second.stop_reason == "complete" and more.posts == 1
+
+    _replace_database(store, None if lost == "whole_database" else backup)
+    if lost == "database_and_files":
+        # Only the directory's guard still shows the second purchase.
+        shutil.rmtree(files)
+        shutil.copytree(tmp_path / "files-backup", files)
+    _refused(case, live, tmp_path, monkeypatch, ceiling_usd=5, samples=2)
+
+
+@pytest.mark.parametrize("where", ["guard", "operations"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "[]",
+        "{}",
+        "nonsense",
+        '{"event_id": 1e999, "data": {}}',
+        '{"event_id": 99999999999999999999, "data": {}}',
+        "[" * 100_000,
+    ],
+)
+def test_a_missing_or_malformed_witness_is_refused_as_an_experiment_error(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    content: str | None,
+) -> None:
+    _, store, _ = _run(case, live, tmp_path, monkeypatch)
+    directory = {
+        "guard": store.parent / ".posting-guard",
+        "operations": store_files_dir(store) / "operations",
+    }[where]
+    (path,) = directory.glob("*.json")
+    path.unlink()
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    _refused(case, live, tmp_path, monkeypatch, samples=2)
+
+
+def test_a_second_store_in_one_directory_is_refused_and_the_first_still_buys(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5-808, AC2: one store per directory. They would share one guard directory."""
+    _run(case, live, tmp_path, monkeypatch)
+    own = _store(tmp_path)
+    with monkeypatch.context() as patched:
+        patched.setitem(globals(), "_store", lambda _tmp: own.with_name("second.sqlite3"))
+        _refused(case, live, tmp_path, monkeypatch)
+    report, _, endpoint = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete" and endpoint.posts == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list any directory")
+@pytest.mark.parametrize("where", ["guard", "operations"])
+def test_witnesses_that_cannot_be_listed_are_not_read_as_none(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+) -> None:
+    """Each file in the directory still opens; only listing it fails, so the reverse check passes."""
+    _, store, _ = _run(case, live, tmp_path, monkeypatch)
+    directory = {
+        "guard": store.parent / ".posting-guard",
+        "operations": store_files_dir(store) / "operations",
+    }[where]
+    directory.chmod(0o300)
+    try:
+        _refused(case, live, tmp_path, monkeypatch, samples=2)
+    finally:
+        directory.chmod(0o700)
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete"
+
+
+def _as_store(monkeypatch: pytest.MonkeyPatch, store: Path) -> None:
+    monkeypatch.setitem(globals(), "_store", lambda _tmp: store)
+
+
+@pytest.mark.parametrize("copy_name", ["arms.db", "copy.sqlite3"])
+def test_a_copy_beside_its_original_buys_nothing_and_the_original_still_buys(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    copy_name: str,
+) -> None:
+    """Every witness matches the copy too: ``arms.db`` even shares the original's files."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    copy = own.with_name(copy_name)
+    copy.write_bytes(_checkpointed(own))
+    if store_files_dir(copy) != store_files_dir(own):
+        shutil.copytree(store_files_dir(own), store_files_dir(copy))
+    with monkeypatch.context() as patched:
+        _as_store(patched, copy)
+        _refused(case, live, tmp_path, patched, samples=2)
+    report, _, endpoint = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete" and endpoint.posts == 2
+
+
+@pytest.mark.parametrize("target", ["copy.sqlite3", "arms.sqlite3", "missing.sqlite3"])
+def test_a_store_reached_through_a_symlink_is_refused_and_the_original_still_buys(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """SQLite follows the link, so the guard is the target's while the owner and lock are not."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    if target == "copy.sqlite3":
+        own.with_name(target).write_bytes(_checkpointed(own))
+    link = tmp_path / "work" / "copy.sqlite3"
+    link.parent.mkdir()
+    link.symlink_to(own.with_name(target))
+    shutil.copytree(store_files_dir(own), store_files_dir(link))
+    endpoint = OpenRouter(reply_for(case.question))
+    with monkeypatch.context() as patched:
+        _as_store(patched, link)
+        with pytest.raises(ExperimentError, match="symbolic link") as caught:
+            _run(case, live, tmp_path, patched, endpoint=endpoint, samples=2)
+    assert str(link) in str(caught.value) and endpoint.posts == 0
+    assert sorted(p.name for p in link.parent.iterdir()) == ["copy-files", "copy.sqlite3"]
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete"
+
+
+def test_a_store_in_a_symlinked_directory_is_one_store(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the file's own link splits the two: a linked directory holds one lock and one owner."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    alias = tmp_path / "alias"
+    alias.symlink_to(own.parent)
+    with monkeypatch.context() as patched:
+        _as_store(patched, alias / own.name)
+        report, _, _ = _run(case, live, tmp_path, patched, samples=2)
+    assert report.stop_reason == "complete"
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=3)
+    assert report.stop_reason == "complete"
+
+
+def test_a_store_from_before_owners_is_claimed_once_no_copy_is_beside_it(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no owner recorded, nothing tells a copy from its original, so neither buys."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    owner = own.with_name(OWNER_FILE)
+    owner.unlink()
+    copy = own.with_name("arms.db")
+    copy.write_bytes(_checkpointed(own))
+    for name in (own, copy):
+        with monkeypatch.context() as patched:
+            _as_store(patched, name)
+            _refused(case, live, tmp_path, patched, samples=2)
+    assert not owner.exists()
+    copy.unlink()
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete" and owner.read_bytes() == b"arms.sqlite3"
+
+
+@pytest.mark.parametrize("damage", ["empty", "directory"])
+def test_a_damaged_owner_file_is_refused(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    owner = own.with_name(OWNER_FILE)
+    owner.unlink()
+    owner.write_bytes(b"") if damage == "empty" else owner.mkdir()
+    _refused(case, live, tmp_path, monkeypatch, samples=2)
+
+
+def test_two_stores_of_one_directory_cannot_run_at_once(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both would pass the check on an empty guard, buy, and refuse each other for good."""
+    sibling = _store(tmp_path).with_name("second.sqlite3")
+    with store_lock(sibling), pytest.raises(ExperimentError, match="lock"):
+        _run(case, live, tmp_path, monkeypatch)
+    assert not _store(tmp_path).exists()
 
 
 def test_a_missing_credential_exits_3_before_anything_is_written(

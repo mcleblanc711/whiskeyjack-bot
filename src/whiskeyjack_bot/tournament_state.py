@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -197,10 +198,25 @@ def guard_root(conn: sqlite3.Connection) -> Path:
     return Path(row[2]).parent / ".posting-guard"
 
 
+def witness_files(directory: Path) -> list[Path]:
+    """Every witness in a directory; only a directory that does not exist holds none (M5-808).
+
+    ``Path.glob`` returns nothing for a directory it is not allowed to list, which would read as
+    "no purchase was ever witnessed".
+    """
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise StorageFailure("cannot list operation witnesses") from None
+    return sorted(directory / name for name in names if name.endswith(".json"))
+
+
 def check_storage(conn: sqlite3.Connection, root: Path) -> None:
     """Compare durable spend/write witnesses against restored SQLite state."""
     try:
-        for path in [*(root / "operations").glob("*.json"), *guard_root(conn).glob("*.json")]:
+        for path in [*witness_files(root / "operations"), *witness_files(guard_root(conn))]:
             envelope = json.loads(path.read_text())
             row = conn.execute(
                 "SELECT data FROM tournament_events WHERE event_id=?", (envelope["event_id"],)
@@ -211,7 +227,16 @@ def check_storage(conn: sqlite3.Connection, root: Path) -> None:
             path = root / "operations" / f"{row[0]}.json"
             if not path.is_file() or not (guard_root(conn) / path.name).is_file():
                 raise StorageFailure("operation artifact missing; platform reconciliation required")
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        sqlite3.Error,
+        # A damaged witness file (M5-808): nested past the decoder, or an id SQLite cannot bind.
+        RecursionError,
+        OverflowError,
+    ):
         raise StorageFailure("cannot verify operation journal and artifacts") from None
 
 

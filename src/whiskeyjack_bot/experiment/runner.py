@@ -56,6 +56,7 @@ from whiskeyjack_bot.experiment.arm_store import (
     append_arm_sample,
     begin_run,
     bind_arm,
+    claim_directory,
     completed_samples,
     finish_run,
     open_store,
@@ -113,8 +114,10 @@ from whiskeyjack_bot.tournament_state import (
     Budget,
     BudgetExhausted,
     ModelOutcomeUnknown,
+    StorageFailure,
     TournamentError,
     budget_context,
+    check_storage,
     events,
     series_spending,
     spending,
@@ -189,8 +192,15 @@ def require_store_location(store_path: Path, live_path: Path, config: AppConfig)
         live = live_path.resolve()
         live_artifacts = config.storage.artifact_root.resolve()
         files = store_files_dir(store).resolve()
+        linked = store_path.is_symlink()
     except (OSError, RuntimeError, ValueError):
         raise ExperimentError(f"cannot resolve experiment store path {store_path}") from None
+    if linked:
+        # SQLite opens the target, so its guard directory would be the target's while the lock,
+        # the owner and the files would be the link's (M5-808).
+        raise ExperimentError(
+            f"experiment store {store_path} is a symbolic link; give the store's real path"
+        )
     if store == live or store.parent == live.parent:
         raise ExperimentError(
             f"experiment store {store_path} must not be in the live ledger's directory: its "
@@ -200,6 +210,24 @@ def require_store_location(store_path: Path, live_path: Path, config: AppConfig)
         raise ExperimentError(
             f"experiment store {store_path} must not write into the live artifact root"
         )
+
+
+def require_unrestored_store(conn: sqlite3.Connection, store_path: Path) -> None:
+    """Refuse to buy from a store that has forgotten a purchase its witnesses show (M5-808).
+
+    The live worker's own check, over the store and its files. A store whose directory already
+    holds another store's witnesses fails it too: one store per directory, because the guard
+    directory is the directory's, and nothing in a witness names its store. A copy of the store
+    passes it, which is what ``claim_directory`` is for.
+    """
+    try:
+        check_storage(conn, store_files_dir(store_path))
+    except StorageFailure:
+        raise ExperimentError(
+            f"experiment store {store_path} and its spend witnesses disagree: it was restored "
+            "from an older copy, a witness file was lost, or its directory holds another store's "
+            "witnesses; refusing to buy"
+        ) from None
 
 
 def prepare_arm(
@@ -435,6 +463,8 @@ def run_arm(
     with store_lock(store_path):
         store = open_store(store_path)
         try:
+            require_unrestored_store(store, store_path)
+            claim_directory(store_path)
             records = bind_arm(
                 store,
                 arm_sha256=arm,
