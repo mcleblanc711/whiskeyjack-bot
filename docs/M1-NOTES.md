@@ -19767,6 +19767,116 @@ which is all the evidence shows. The reviewer also reproduced the M1-378 collisi
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
 
+## M1-380 — a comment refused with 429 is posted again
+
+**What shipped.** `tournament.complete_comment` may repeat a comment POST when every attempt so far
+was recorded as HTTP 429. `_comment_refused_unprocessed` reads the history,
+`_repost_refused_comment` checks the platform and posts, and `_post_comment` is the POST and its
+recording, moved out of `complete_comment` unchanged. One new journal kind, `comment_repost`.
+
+**The live failure (2026-12-28).** Question 47615's forecast was confirmed at 12:36Z. Its comment
+POST was answered 429 at 12:37Z (`comment_post_failed`, `http_status: 429`, recorded thanks to
+M1-374). Every poll until 2026-12-30T12:12Z failed and paged. It ended with an
+`acknowledge-comment-absence`, so that forecast has no comment.
+
+### Decision — 429 is evidence, and the only status that is
+
+The standing rule is that an uncertain POST is never repeated. It is unchanged. A 429 says the
+request was not handled, and it is the only status that says so:
+- 408 and 425 also invite a retry, but a proxy can send them after the origin began work.
+- 503 is often sent before the origin sees a request, and often not.
+- Other 4xx refuse the body, so sending the same body again would be refused again.
+
+### Decision — two witnesses, not one
+
+The status could be wrong, so the platform is asked too. Both listings must show no comment carrying
+the marker: the one the poll already took, and a second read with `require_complete` (M1-374). As in
+the acknowledgement, a comment that carries the marker but fails the matcher counts as present. An
+incomplete or failed read stops the repeat.
+
+### Decision — each repeat leaves a witness outside the ledger
+
+The rule reads the ledger's history, and restoring a backup rolls that back. So each repeat first
+writes an operation witness, as a forecast POST does, with a copy in `.posting-guard`.
+`reconcile_restored` imports what the backup lacks, unchanged. More witnesses than `comment_repost`
+rows means an attempt whose outcome is lost, and reposting ends for that record. A process killed
+between the witness and the row also ends it, although nothing was sent: the safe direction.
+
+### Decision — the whole history decides, not the last failure
+
+A timeout followed by a 429 is still uncertain: the 429 says nothing about the first POST. The rule
+is a count. Attempts are the one `comment_intent` plus each `comment_repost`; every one must have a
+`comment_post_failed` with the exact int 429, and no receipt of either kind may exist. The repost
+row is written **before** the POST, so a process killed mid-POST leaves one attempt without an
+outcome, which closes reposting for good.
+
+### Decision — no second `comment_intent`
+
+`acknowledge_comment_absence` requires exactly one intent, and the repost sends that intent's stored
+text, so the bytes and the marker are the same on every attempt. The repost row carries the intent's
+digest.
+
+### Decision — a malformed history is a `StorageFailure`
+
+The journal admits any JSON (012), and this path is the first to read these rows' fields. They are
+checked before anything is recorded or sent. A wrong *status* is not malformed: it is not a 429, and
+closes reposting quietly.
+
+### Deviation
+
+`complete_comment`'s verifying call after a POST now passes `allow_post=False`. Before, an existing
+intent was enough to stop a second POST there; now an intent can lead to one, so the verifying read
+says so itself.
+
+### Rejected — waiting and retrying inside the same poll, and why not
+
+It would hold the worker lock during a rate limit that other questions' posts are also hitting.
+Polls are five minutes apart, which is the backoff.
+
+### Rejected — retrying a forecast POST on 429, and why not
+
+A forecast is the paid, scored write, with its own idempotency reservation and uncertain-outcome
+path (M2-708, M2-711). Nothing in this incident touched it.
+
+### Deferred (do not read the absence as an omission)
+
+- **The first 429 still fails its own poll** and sends one page. The next poll clears it.
+- **`Retry-After` is not read.** The journal records a status and no header.
+
+### Review round 1 — CHANGES REQUESTED on `48ee6d5`, three findings, all reproduced and fixed
+
+- **B1.** Only the second listing was checked, so a marker the first one showed was forgotten. The
+  two decisions above are the fixes for this and B2.
+- **B2.** Reposts left no external witness, so a restored backup could forget a timed-out repeat and
+  post again, or start the count of five again.
+- **B3.** A malformed stored row escaped as `KeyError` or `AttributeError`, in one case after the
+  `comment_repost` row was written.
+
+The new tests failed on `48ee6d5` before the fix. Eight mutants of the fix were run. The one that
+ignored the second listing survived at first, and the either-read test now covers both orders.
+
+### Review round 2 — B1 and B2 closed, B3 still open on `1eec14b`, reproduced and fixed
+
+An intent with an extra field holding `1e999` passed the field checks. That is valid JSON to SQLite and
+infinity to Python, so hashing the intent raised a raw `ValueError`. The intent must now have exactly
+the five fields this module writes, each checked, so nothing unhashable can reach the digest. The
+property test could not have found it: it wrote rows through `append`, which refuses such values. It
+inserts raw JSON now.
+
+A sibling found while fixing: JSON nested 999 deep is valid to SQLite and raises `RecursionError` in
+Python's decoder. Both journal readers in `tournament_state` turn that into `StorageFailure` now, for
+every caller.
+
+### Standing risk — not verifiable offline
+
+That Metaculus's 429 always precedes handling is inferred from what the status means, not measured.
+The listing check exists because of that. The unverified case is a comment created, answered 429,
+and also missing from a complete listing read at least one poll later.
+
+### Review
+
+Rounds 1 (`48ee6d5`) and 2 (`1eec14b`): CHANGES REQUESTED, fixed as described above. Round 3 (`476c818`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
+
 ## M1-368 — AskNews's own signals as document labels
 
 **What shipped.** Label set `asknews_signals` v1 with six keys, written by
