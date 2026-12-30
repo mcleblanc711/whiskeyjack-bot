@@ -19759,3 +19759,80 @@ decision heading said the bounds hold "for every seed". They held across the 30 
 which is all the evidence shows. The reviewer also reproduced the M1-378 collision
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
+
+## M1-368 — AskNews's own signals as document labels
+
+**What shipped.** Label set `asknews_signals` v1 with six keys, written by
+`research/asknews_signals.py` from the stored artifacts. `label-documents` back-fills it, and both
+drivers write it after each attempt through `label_checkpointed_runs`. `labels.py` gains keys closed
+by shape. No migration and no config field.
+
+### What the artifacts carry (AC1)
+
+Read 2026-12-30 from all 498 stored AskNews artifacts, 4,305 articles. Every field the row names is
+present on every article, with one type each.
+
+| Field | Type | Present | Distinct values |
+| --- | --- | --- | --- |
+| `language` | text | 4,305 | 29 (`en` 1,831; also `en-US`, `en-us`) |
+| `country` | text | 4,305 | 99 (`Unknown` 987) |
+| `page_rank` | integer | 4,305 | 1,420 (10,000,000 on 429) |
+| `reporting_voice` | text | 4,305 | 10 (`Objective` 3,737) |
+| `sentiment` | integer | 4,305 | 3 (-1, 0, 1) |
+| `bias` | text | 4,305 | 13 (`None` 3,922) |
+
+None is absent. All 4,189 stored AskNews documents match an article by URL and content hash. A
+read-only dry run on the live ledger would write 4,189 labellings: 0 unmatched, 0 missing, 0
+malformed, in 11.5 s.
+
+### Decision — keys closed by shape, and why
+
+M1-615's registry admits listed lower-case tokens. AC2 asks for the provider's values exactly as
+written, and they are neither: `en-US`, `Source Selection`, 1,420 page ranks. Listing them would refuse
+the next value AskNews invents, and lower-casing them is the coercion AC2 forbids. So a key may
+name a shape (`provider_text` or `provider_integer`) instead of a list. The registry stays closed:
+the writer and the reader both refuse any value that is not in the shape's one canonical form.
+
+### Decision — JSON spelling for the provider's values, bare words for ours
+
+`missing` and `malformed` must not be confusable with a provider string that reads the same. A stored
+text value keeps its JSON quotes, so `"missing"` is the provider's and `missing` is ours. AskNews's
+own `"None"` and `"Unknown"` are values it sent, and are kept as values.
+
+### Decision — published digests do not move
+
+`LabelSetVersion.sha256` includes the shapes only when a set has any. The two M1-369 pins are
+unchanged.
+
+### Decision — both writers read the artifact
+
+The live path could have carried the fields from the adapter. Reading the stored artifact in both
+places gives one rule, so a live label and a back-filled one cannot differ, and the adapter and
+its hashes are untouched. A document finds its article by the adapter's own duplicate key (URL and
+content hash), first occurrence kept, as the adapter keeps it. In 6 cases one run holds the same URL
+with different signals; the hash and that order decide.
+
+### Decision — two best-effort passes
+
+`label_checkpointed_runs` runs the M1-369 labels, then these, each under its own deadline. Either can
+fail without stopping the other or the poll.
+
+### Deviation
+
+A blank string is `malformed`, not `missing`: the provider sent something, and it is not a value.
+Text over 200 characters is `malformed` too. No value stored so far is either.
+
+### Rejected — labelling `classification`, `continent` and `provocative` too, and why not
+
+They are present on every article as well, but the row does not name them, and a published set is
+frozen. They stay in the artifacts, so a version 2 can back-fill them if a question needs them.
+
+### Deferred (do not read the absence as an omission)
+
+- **The attribution report does not read these labels.** Using them is RQ6 analysis (D63).
+- **Whether page rank or bias predicts anything** is not claimed here.
+
+### Standing risk — not verifiable offline
+
+- With raw retention off there is no artifact, so there are no signals. Live retention is on.
+- The counts above come from the operator's artifacts, which are not in the repository.

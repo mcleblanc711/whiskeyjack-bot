@@ -778,6 +778,15 @@ uv run whiskeyjack-bot label-documents --config config.yaml
   to match against. Those get a class and no match label.
 - `--dry-run` opens the ledger read-only and reports what a real run would write.
 
+The same command writes **AskNews's own signals** (M1-368): language, country, page rank,
+reporting voice, sentiment and bias, copied from each run's stored artifact under
+`storage.artifact_root`. They are the provider's claims, stored exactly as it sent them. The output's
+`asknews_signals` block counts them:
+- `missing` and `malformed` count values by field. Both are stored as such, never guessed.
+- `unmatched` is documents with no article of the same URL and content hash in the artifact.
+- `artifact_unreadable` is documents whose artifact is lost, damaged or was never kept. They are
+  skipped, and a later run tries them again.
+
 ### 9. The local-source lens (opt-in, collect-only)
 
 The lens (M1-358, D53, `docs/LOCAL-LENS-NOTES.md`) buys extra retrieval aimed at **publishers
