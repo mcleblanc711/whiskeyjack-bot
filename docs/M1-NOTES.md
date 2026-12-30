@@ -19852,3 +19852,7 @@ reviewer found no input that does this, and neither did the 4,189 live documents
 
 - With raw retention off there is no artifact, so there are no signals. Live retention is on.
 - The counts above come from the operator's artifacts, which are not in the repository.
+
+### Review
+
+Round 1 (`552e39b`): CHANGES REQUESTED, three findings, fixed in `e61afb5` as described above. Round 2 (`e61afb5`): APPROVE, no blocking findings. The duplicate-article observation stays open as an unproven edge. The reviewer could not run pytest in its sandbox.
