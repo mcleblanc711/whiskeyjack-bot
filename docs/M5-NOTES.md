@@ -1311,3 +1311,59 @@ round-1 failures on `ef8a691` and confirmed them closed on `3bc59b4`:
 The one observation repeats round 1's non-blocking replay-from-`records.jsonl` candidate, which
 stays Deferred (above).
 
+## M5-808 — refuse purchases after an experiment store is restored
+
+`run_arm` now runs the live worker's `check_storage` over the store and its files, inside the run's
+lock and before its first write. A disagreement is an `ExperimentError` with the store's path. Nothing
+is bought and the store is left byte for byte as it was. Without the check, a store restored from an
+older copy bought the forgotten sample again, and its ceiling did not count the first purchase.
+
+### Decision — one store per directory, and why
+
+`check_storage` reads `<database directory>/.posting-guard`, and a witness does not name its store.
+AC2 allows either enforcing one store per directory or telling stores apart.
+
+One per directory needs no new rule for whose witness is whose: the same check refuses a second store
+beside one that has bought, and the first store carries on. The operator's real layout already obeys
+it: `data/experiments/arms.sqlite3`, with the M1-414 smoke run in its own subdirectory.
+
+The check alone has one gap. Two new stores started together in an empty directory would both pass,
+both buy, and then refuse each other for good. So a run also holds a lock on the directory.
+
+### Decision — refuse, with no repair command, and why
+
+The live ledger has `reconcile_restored` because a live record can be checked against the platform. A
+replay purchase has no such witness outside this machine. The runbook gives the two ways on: the newest
+copy, or a new store in a new directory.
+
+### Deviation — `check_storage` itself changed by two exception types
+
+A witness file nested past the JSON decoder's depth, or holding an id too large for SQLite, left it as
+`RecursionError` or `OverflowError`. Both are `StorageFailure` now, for every caller, the live worker
+included. Neither ever let a purchase through: the check still raised.
+
+### Rejected — attributing a guard file to a sibling store by looking in its `-files` directory, and why not
+
+It would let stores share a directory, but a sibling whose files were moved would turn into a false
+restore. It is also a second rule to keep in step with the witness writer.
+
+### Rejected — checking before every purchase, and why not
+
+The run holds both locks, so only something outside the program can change the store under it. The check
+reads every witness, so running it before each purchase costs time that grows with the square of the
+run.
+
+### Deferred (do not read the absence as an omission)
+
+- `experiment report` still reads a restored store. It buys nothing, and it judges completeness from
+  the spec, so a lost sample shows as missing.
+- A process killed between a witness's row and its files leaves a store that refuses to buy. The live
+  ledger has the same rule, and no call had been made at that point.
+
+### Standing risk — not verifiable offline
+
+If the database, its `-files` and the directory's guard are all restored from one older copy, nothing
+on the machine shows the lost purchase. The live ledger has the same limit. Only the provider's bill
+would show it.
+
+Checked read-only on 2026-12-30: the operator's real store (19 witnesses, 19 reservations) passes.

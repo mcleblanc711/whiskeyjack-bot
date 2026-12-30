@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -274,6 +275,128 @@ def test_a_concurrent_run_is_refused_by_the_store_lock(
 ) -> None:
     with store_lock(_store(tmp_path)), pytest.raises(ExperimentError, match="lock"):
         _run(case, live, tmp_path, monkeypatch)
+
+
+def _checkpointed(store: Path) -> bytes:
+    """The store's whole content as one file, as a backup would hold it."""
+    conn = sqlite3.connect(store)
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+    return store.read_bytes()
+
+
+def _replace_database(store: Path, content: bytes | None) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        store.with_name(store.name + suffix).unlink(missing_ok=True)
+    if content is not None:
+        store.write_bytes(content)
+
+
+def _refused(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    **overrides: Any,
+) -> None:
+    """A run is refused with the path, before a call and before the store is written."""
+    store = _store(tmp_path)
+    before = _checkpointed(store) if store.exists() else None
+    endpoint = OpenRouter(reply_for(case.question))
+    with pytest.raises(ExperimentError) as caught:
+        _run(case, live, tmp_path, monkeypatch, endpoint=endpoint, **overrides)
+    assert str(store) in str(caught.value) and "witnesses" in str(caught.value)
+    assert caught.value.__suppress_context__
+    assert endpoint.posts == 0
+    if before is not None:
+        assert _checkpointed(store) == before, "a refused run records nothing"
+
+
+@pytest.mark.parametrize("lost", ["database", "database_and_files", "whole_database"])
+def test_a_store_restored_from_an_older_copy_buys_nothing(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+) -> None:
+    """M5-808, AC1. The restored journal has forgotten a purchase its witnesses still show."""
+    pricey = OpenRouter(reply_for(case.question), cost=0.9)
+    first, store, _ = _run(
+        case, live, tmp_path, monkeypatch, endpoint=pricey, ceiling_usd=1, samples=2
+    )
+    assert first.stop_reason == "ceiling" and first.forecasts == 1
+    files = store_files_dir(store)
+    backup = _checkpointed(store)
+    shutil.copytree(files, tmp_path / "files-backup")
+    # AC3: an unrestored store is bought from again, under a raised ceiling.
+    second, _, more = _run(case, live, tmp_path, monkeypatch, ceiling_usd=5, samples=2)
+    assert second.stop_reason == "complete" and more.posts == 1
+
+    _replace_database(store, None if lost == "whole_database" else backup)
+    if lost == "database_and_files":
+        # Only the directory's guard still shows the second purchase.
+        shutil.rmtree(files)
+        shutil.copytree(tmp_path / "files-backup", files)
+    _refused(case, live, tmp_path, monkeypatch, ceiling_usd=5, samples=2)
+
+
+@pytest.mark.parametrize("where", ["guard", "operations"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "[]",
+        "{}",
+        "nonsense",
+        '{"event_id": 1e999, "data": {}}',
+        '{"event_id": 99999999999999999999, "data": {}}',
+        "[" * 100_000,
+    ],
+)
+def test_a_missing_or_malformed_witness_is_refused_as_an_experiment_error(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    where: str,
+    content: str | None,
+) -> None:
+    _, store, _ = _run(case, live, tmp_path, monkeypatch)
+    directory = {
+        "guard": store.parent / ".posting-guard",
+        "operations": store_files_dir(store) / "operations",
+    }[where]
+    (path,) = directory.glob("*.json")
+    path.unlink()
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    _refused(case, live, tmp_path, monkeypatch, samples=2)
+
+
+def test_a_second_store_in_one_directory_is_refused_and_the_first_still_buys(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M5-808, AC2: one store per directory. They would share one guard directory."""
+    _run(case, live, tmp_path, monkeypatch)
+    own = _store(tmp_path)
+    with monkeypatch.context() as patched:
+        patched.setitem(globals(), "_store", lambda _tmp: own.with_name("second.sqlite3"))
+        _refused(case, live, tmp_path, monkeypatch)
+    report, _, endpoint = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete" and endpoint.posts == 2
+
+
+def test_two_stores_of_one_directory_cannot_run_at_once(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both would pass the check on an empty guard, buy, and refuse each other for good."""
+    sibling = _store(tmp_path).with_name("second.sqlite3")
+    with store_lock(sibling), pytest.raises(ExperimentError, match="lock"):
+        _run(case, live, tmp_path, monkeypatch)
+    assert not _store(tmp_path).exists()
 
 
 def test_a_missing_credential_exits_3_before_anything_is_written(

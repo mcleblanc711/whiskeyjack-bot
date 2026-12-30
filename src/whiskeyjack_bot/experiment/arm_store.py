@@ -11,7 +11,8 @@ live ledger -- through the caller's read-only connection -- every time it append
 submission or posting code reads. Its ``tournament_events`` is the priced client's spend journal,
 restricted by trigger to spend and model-call kinds (owner decision on AC7, 2026-11-17).
 
-**One run at a time.** A run holds an exclusive lock on ``<store>.lock`` for its whole duration.
+**One run at a time.** A run holds an exclusive lock on ``<store>.lock``, and one on the store's
+directory (M5-808: one store per directory), for its whole duration.
 The priced client's replay-cache check sits outside its reservation transaction, so two
 concurrent runs of one arm could otherwise both buy the same sample.
 """
@@ -53,6 +54,9 @@ _SHA256_TEXT: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 # Tables whose presence means the file is a ledger, not an experiment store.
 _LEDGER_TABLES: Final = frozenset({"schema_migrations", "forecast_records"})
+
+# One per directory: every store in a directory shares its ``.posting-guard``.
+_DIR_LOCK: Final = ".experiment-store.lock"
 
 SampleOutcome = Literal["forecast", "generation_failed", "outcome_unknown"]
 
@@ -317,9 +321,7 @@ def read_arm(conn: sqlite3.Connection, arm_sha256: str) -> StoredArm:
 
 
 @contextmanager
-def store_lock(path: Path) -> Iterator[None]:
-    """Hold an exclusive, non-blocking lock on ``<store>.lock`` for one run."""
-    lock_path = path.with_name(path.name + ".lock")
+def _exclusive(lock_path: Path) -> Iterator[None]:
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -335,6 +337,17 @@ def store_lock(path: Path) -> Iterator[None]:
         yield
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def store_lock(path: Path) -> Iterator[None]:
+    """Hold two exclusive, non-blocking locks for one run: the store's and its directory's.
+
+    The directory's (M5-808) is what makes one store per directory hold for two runs started
+    together: each would pass the witness check over an empty guard, and then buy.
+    """
+    with _exclusive(path.with_name(path.name + ".lock")), _exclusive(path.with_name(_DIR_LOCK)):
+        yield
 
 
 def canonical_json(value: object) -> str:

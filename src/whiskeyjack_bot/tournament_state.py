@@ -210,7 +210,16 @@ def check_storage(conn: sqlite3.Connection, root: Path) -> None:
             path = root / "operations" / f"{row[0]}.json"
             if not path.is_file() or not (guard_root(conn) / path.name).is_file():
                 raise StorageFailure("operation artifact missing; platform reconciliation required")
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        sqlite3.Error,
+        # A damaged witness file (M5-808): nested past the decoder, or an id SQLite cannot bind.
+        RecursionError,
+        OverflowError,
+    ):
         raise StorageFailure("cannot verify operation journal and artifacts") from None
 
 
