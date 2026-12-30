@@ -23,7 +23,7 @@ import json
 import re
 import sqlite3
 import traceback
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -59,7 +59,7 @@ from whiskeyjack_bot.submission_gateway import (
 from whiskeyjack_bot.bounds import MAX_BODY_LENGTH
 from whiskeyjack_bot.submission_live import (
     _MAX_CATEGORIES,
-    _MAX_OPTION_LABEL,
+    _MAX_LABEL_BYTES,
     _MAX_SNAPSHOT_VALUES,
     BinaryPost,
     ForecastEntry,
@@ -1430,28 +1430,92 @@ def test_a_multiple_choice_snapshot_reproduces_its_own_verdict(
     assert _replay_from_snapshot_alone(rendered) is (outcome == "confirmed")
 
 
-def test_a_maximal_multiple_choice_snapshot_still_carries_its_evidence() -> None:
+def _labels_filling_the_budget(count: int, filler: str, *, over: bool = False) -> tuple[str, ...]:
+    """``count`` distinct labels of ``filler`` at the label budget, or one step past it.
+
+    Sized with ``json.dumps`` directly rather than the module's helper, so the helper is not
+    its own oracle. ``over`` pads the first label until the budget is crossed.
+    """
+
+    def rendered(labels: Sequence[str]) -> int:
+        return sum(len(json.dumps(label)) + 1 for label in labels)
+
+    unit = len(json.dumps(filler)) - 2
+    each = (_MAX_LABEL_BYTES // count - 6) // unit
+    labels = [filler * each + f"{index:03d}" for index in range(count)]
+    spare = (_MAX_LABEL_BYTES - rendered(labels)) // unit
+    labels[0] = filler * spare + labels[0]
+    if over:
+        labels[0] = filler + labels[0]
+        assert rendered(labels) > _MAX_LABEL_BYTES
+    else:
+        assert _MAX_LABEL_BYTES - unit < rendered(labels) <= _MAX_LABEL_BYTES
+    return tuple(labels)
+
+
+# Question 47608's option labels as Metaculus published them (2026-12-28). The longest is 185
+# characters; the forecast was generated and recorded, then refused at approval on every poll
+# until the question closed.
+LONG_LIVE_LABELS = (
+    "Soliman made no statement on his own behalf (he declined the invitation, said nothing, or "
+    "answered only procedural questions)",
+    "Soliman made a statement on his own behalf that contained no reference to Israel, Zionism "
+    "or Zionists, Gaza, Palestine or Palestinians, Jewish people or Judaism, or the "
+    "Israel\u2013Hamas war",
+    "Soliman made a statement on his own behalf that contained at least one such reference",
+)
+
+
+def test_the_long_labels_metaculus_publishes_are_postable_and_read_back() -> None:
+    """M2-718: the live labels, through the payload door and the refetch door."""
+    assert max(len(label) for label in LONG_LIVE_LABELS) == 185
+    values = (0.3, 0.16, 0.54)
+    plan = plan_from_payload(
+        {
+            "question_type": "multiple_choice",
+            "probability_yes_per_category": dict(zip(LONG_LIVE_LABELS, values, strict=True)),
+        },
+        expected_cdf_points=201,
+    )
+    assert isinstance(plan, MultipleChoicePost)
+    question = FakeQuestion(
+        history=[_entry(NEW_START, list(values))], options=list(LONG_LIVE_LABELS)
+    )
+    history = read_my_forecasts(question)
+    assert history is not None and history.option_labels == LONG_LIVE_LABELS
+
+
+@pytest.mark.parametrize("filler", ["a", "\u00e9", "\U0001f600"])
+def test_a_maximal_multiple_choice_snapshot_still_carries_its_evidence(filler: str) -> None:
     """The bound is measured here, not asserted in a comment.
 
-    `_MAX_OPTION_LABEL` exists so the worst accepted multiple-choice snapshot fits
+    `_MAX_LABEL_BYTES` exists so the worst accepted multiple-choice snapshot fits
     `MAX_BODY_LENGTH` **by construction**. This renders that worst case -- `_MAX_CATEGORIES`
-    labels at the full length, every character one that `ensure_ascii=True` escapes to six
-    bytes, values that render long, and the platform reporting them in reverse order -- and
+    labels that together fill the label budget, every character one that `ensure_ascii=True`
+    escapes, values that render long, and the platform reporting them in reverse order -- and
     asserts the envelope still holds its evidence. If someone raises either constant, this
     test is what fails.
+
+    Parametrized over what a character can cost: one byte, six, and the twelve of a surrogate
+    pair, which the per-character bound this replaced did not count (M2-718).
     """
     count = _MAX_CATEGORIES
-    labels = tuple(
-        # A non-ASCII character so each one renders as \uXXXX: the six-bytes-per-character
-        # worst case the bound was computed against, not the one-byte best case.
-        ("\u00e9" * (_MAX_OPTION_LABEL - 3)) + f"{index:03d}"
-        for index in range(count)
-    )
+    labels = _labels_filling_the_budget(count, filler)
     probabilities = tuple(1.0 / count for _ in range(count))
     plan = MultipleChoicePost(
         probability_yes_per_category=tuple(zip(labels, probabilities, strict=True))
     )
-    assert all(len(label) == _MAX_OPTION_LABEL for label in labels)
+    # Accepted at the front door, so this is the worst *accepted* case and not merely a big one.
+    assert isinstance(
+        plan_from_payload(
+            {
+                "question_type": "multiple_choice",
+                "probability_yes_per_category": dict(zip(labels, probabilities, strict=True)),
+            },
+            expected_cdf_points=201,
+        ),
+        MultipleChoicePost,
+    )
 
     platform_order = tuple(reversed(labels))
     by_label = dict(zip(labels, probabilities, strict=True))
@@ -1482,22 +1546,32 @@ def test_a_maximal_multiple_choice_snapshot_still_carries_its_evidence() -> None
     assert _replay_from_snapshot_alone(rendered) is True
 
 
-def test_a_payload_option_label_past_the_bound_is_refused_before_any_post() -> None:
-    """Refused pre-post, so the cost never lands after one, and the value is not echoed."""
+@pytest.mark.parametrize("filler", ["a", "\u00e9", "\U0001f600"])
+@pytest.mark.parametrize("count", [2, _MAX_CATEGORIES])
+def test_payload_option_labels_past_the_budget_are_refused_before_any_post(
+    count: int, filler: str
+) -> None:
+    """Refused pre-post, so the cost never lands after one, and the value is not echoed.
+
+    At 64 labels of a surrogate-pair character each label is about 63 characters: every one
+    passed the old 128-character bound, and together they outgrew the snapshot.
+    """
+    labels = _labels_filling_the_budget(count, filler, over=True)
     payload = {
         "question_type": "multiple_choice",
-        "probability_yes_per_category": {"a" * (_MAX_OPTION_LABEL + 1): 0.5, "b": 0.5},
+        "probability_yes_per_category": {label: 1.0 / count for label in labels},
     }
-    with pytest.raises(LiveSubmissionError) as excinfo:
+    with pytest.raises(LiveSubmissionError, match="option labels render to more than") as excinfo:
         plan_from_payload(payload, expected_cdf_points=201)
-    assert "a" * 32 not in str(excinfo.value)
+    assert filler * 8 not in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
     "options",
     [
         [f"option-{index:05d}" for index in range(_MAX_CATEGORIES + 1)],
-        ["a" * (_MAX_OPTION_LABEL + 1), "b"],
+        list(_labels_filling_the_budget(2, "a", over=True)),
+        list(_labels_filling_the_budget(_MAX_CATEGORIES, "\U0001f600", over=True)),
     ],
 )
 def test_an_oversized_platform_option_list_reads_as_no_labels(options: list[str]) -> None:
