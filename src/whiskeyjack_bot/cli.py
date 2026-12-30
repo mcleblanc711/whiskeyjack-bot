@@ -196,13 +196,18 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument(
         "--question-id", type=int, help="restrict to the forecast records of one question"
     )
+    ingest.add_argument(
+        "--full",
+        action="store_true",
+        help="also refetch every settled post, instead of each one once a week",
+    )
 
     label_documents = subparsers.add_parser(
         "label-documents",
         help=(
             "write the publisher_class and resolution_source_match labels of every stored "
-            "document (M1-369); append-only, skips what this registry already labelled, "
-            "calls no provider"
+            "document (M1-369), and AskNews's own signals from the stored artifacts (M1-368); "
+            "append-only, skips what is already labelled, calls no provider"
         ),
     )
     label_documents.add_argument("--config", default="config.yaml", type=Path)
@@ -1119,7 +1124,8 @@ def _run_verify_submission(args: argparse.Namespace) -> int:
 
 
 def _run_label_documents(args: argparse.Namespace) -> int:
-    """Label every stored document under ``publisher_class`` and ``resolution_source_match``.
+    """Label every stored document under ``publisher_class`` and ``resolution_source_match``,
+    and every stored AskNews document under ``asknews_signals`` (M1-368).
 
     The back-fill half of M1-369 (the persist path labels new documents as they are stored).
     Append-only and idempotent: a document this registry already labelled is skipped, so a
@@ -1131,6 +1137,7 @@ def _run_label_documents(args: argparse.Namespace) -> int:
 
     from whiskeyjack_bot.config import ConfigError
     from whiskeyjack_bot.env_verify import EXIT_CONFIG_INVALID, EXIT_ENV_MISSING, EXIT_OK
+    from whiskeyjack_bot.research import asknews_signals
     from whiskeyjack_bot.research.allowlist import AllowlistError
     from whiskeyjack_bot.research.document_labels import DocumentLabellingError, backfill
     from whiskeyjack_bot.research.publishers import PublisherRegistryError, load_registry
@@ -1156,12 +1163,16 @@ def _run_label_documents(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     try:
         summary = backfill(connection, registry, dry_run=args.dry_run)
+        signals = asknews_signals.backfill(
+            connection, config.storage.artifact_root, dry_run=args.dry_run
+        )
     except DocumentLabellingError as exc:
         print(f"refused: {exc}")
         return EXIT_REFUSED
     finally:
         connection.close()
-    print(json.dumps(dataclasses.asdict(summary), indent=2, sort_keys=True))
+    report = {**dataclasses.asdict(summary), "asknews_signals": signals.as_dict()}
+    print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
 
 
@@ -1183,8 +1194,10 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
     from whiskeyjack_bot.resolution_ingest import (
         ResolutionIngestError,
         ingest_resolutions,
+        notify_gone,
         notify_withheld,
         sdk_post_fetcher,
+        unresolved_gone_records,
         withheld_records,
     )
 
@@ -1209,25 +1222,35 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
             return EXIT_ENV_MISSING
         try:
             results = ingest_resolutions(
-                connection, sdk_post_fetcher(client), question_id=args.question_id
+                connection,
+                sdk_post_fetcher(client),
+                question_id=args.question_id,
+                full=args.full,
             )
             withheld = withheld_records(connection, results)
+            lost = unresolved_gone_records(connection, results)
         except ResolutionIngestError as exc:
             print(f"refused: {exc}")
             return EXIT_REFUSED
         # M4-807. `emit` absorbs every failure, so the exit code below is decided by the
         # results alone. The notifier is built only when there is something to send, after
         # the ledger work is done.
-        if withheld:
+        if withheld or lost:
             with notifier_context(build_notifier(config)):
                 notify_withheld(withheld)
-        failed = 0
+                notify_gone(lost)
+        failed = gone = not_due = 0
         for result in results:
-            if result.status == "failed":
-                failed += 1
+            if result.status == "not_due":
+                # Counted, not listed: it is most of the ledger on every run (M4-810).
+                not_due += 1
+                continue
+            if result.status in ("failed", "gone"):
+                failed += result.status == "failed"
+                gone += result.status == "gone"
                 print(
-                    f"question {result.question_id}  record {result.record_id}  failed: "
-                    f"{result.detail}"
+                    f"question {result.question_id}  record {result.record_id}  "
+                    f"{result.status}: {result.detail}"
                 )
                 continue
             kind = "-" if result.kind is None else result.kind
@@ -1237,7 +1260,10 @@ def _run_ingest_resolutions(args: argparse.Namespace) -> int:
                 f"question {result.question_id}  record {result.record_id}  "
                 f"{result.status}  kind {kind}  scorable {scorable}{moved}"
             )
-        print(f"records: {len(results)}  failed: {failed}  withheld: {len(withheld)}")
+        print(
+            f"records: {len(results)}  failed: {failed}  withheld: {len(withheld)}  "
+            f"gone: {gone}  settled, not due: {not_due}"
+        )
         return EXIT_REFUSED if failed else EXIT_OK
     finally:
         connection.close()

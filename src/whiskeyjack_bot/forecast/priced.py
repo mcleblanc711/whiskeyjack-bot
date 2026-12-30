@@ -92,10 +92,15 @@ class PricedModel:
 # stored Sol records (2026-09-07 to 09-10) no longer rebuild in the fidelity gate, which the
 # leakage guard makes moot: their questions opened before every registered arm model was in
 # service, and Sol itself has no in-service instant.
+# GPT-6.3 Astra (M1-414): read from the same listing on 2026-12-12 at 8/40 on its base endpoints
+# (OpenAI, Bedrock); max_price 8/40 excludes OpenAI's fast tier (16/80). Its ID is as long as
+# 6.2's, so for the same messages its request body is the same length and its reservation is
+# exactly 6.2's. GPT-6.2 Astra stays registered: the M1-412 smoke arm's records name it.
 PRICED_MODELS: Final[dict[str, PricedModel]] = {
     "openrouter/openai/gpt-5.6-sol": PricedModel("openai/gpt-5.6-sol", 5, 30),
     "openrouter/openai/gpt-6-astra": PricedModel("openai/gpt-6-astra", 10, 50),
     "openrouter/openai/gpt-6.2-astra": PricedModel("openai/gpt-6.2-astra", 8, 40),
+    "openrouter/openai/gpt-6.3-astra": PricedModel("openai/gpt-6.3-astra", 8, 40),
 }
 
 
@@ -108,9 +113,12 @@ PRICED_MODELS: Final[dict[str, PricedModel]] = {
 # question rather than admitted on a guess. A model missing here is refused, never defaulted.
 # GPT-6.2 Astra (M1-412): the listing's `created` stamp is 2026-11-17T18:00:23Z, read on
 # 2026-12-05; the end of that day is the bound, by the same rule.
+# GPT-6.3 Astra (M1-414): `created` is 2026-12-11T13:42:30Z, read on 2026-12-12; the end of that
+# day is the bound.
 MODEL_IN_SERVICE: Final[dict[str, datetime]] = {
     "openrouter/openai/gpt-6-astra": datetime(2026, 9, 11, tzinfo=timezone.utc),
     "openrouter/openai/gpt-6.2-astra": datetime(2026, 11, 18, tzinfo=timezone.utc),
+    "openrouter/openai/gpt-6.3-astra": datetime(2026, 12, 12, tzinfo=timezone.utc),
 }
 
 

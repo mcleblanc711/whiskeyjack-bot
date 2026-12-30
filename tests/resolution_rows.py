@@ -275,9 +275,15 @@ def seed_submitted(
     question_id: int,
     post_id: int | None,
     question_type: str = "binary",
+    tournament_id: str = "33122",
 ) -> str:
     seed_record(
-        conn, record_id, question_id=question_id, post_id=post_id, question_type=question_type
+        conn,
+        record_id,
+        question_id=question_id,
+        post_id=post_id,
+        question_type=question_type,
+        tournament_id=tournament_id,
     )
     walk_to_submitted(conn, record_id)
     return record_id

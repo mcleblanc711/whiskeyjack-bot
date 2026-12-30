@@ -1144,7 +1144,20 @@ def test_a_live_run_labels_every_document_its_research_stored(
     assert batch.records_written == 3
     stored = {row[0] for row in rows(ledger, "SELECT document_id FROM research_documents")}
     assert stored
-    for label_set in ("publisher_class", "resolution_source_match"):
+    asknews = {
+        row[0]
+        for row in rows(
+            ledger,
+            "SELECT document_id FROM research_documents JOIN research_runs "
+            "USING (retrieval_run_id) WHERE provider = 'asknews'",
+        )
+    }
+    assert asknews
+    for label_set, expected in (
+        ("publisher_class", stored),
+        ("resolution_source_match", stored),
+        ("asknews_signals", asknews),  # M1-368
+    ):
         labelled = {
             row[0]
             for row in ledger.execute(
@@ -1152,7 +1165,7 @@ def test_a_live_run_labels_every_document_its_research_stored(
                 (label_set,),
             ).fetchall()
         }
-        assert labelled == stored, label_set
+        assert labelled == expected, label_set
 
 
 def test_a_labelling_failure_never_changes_a_live_run(
@@ -1166,4 +1179,5 @@ def test_a_labelling_failure_never_changes_a_live_run(
     monkeypatch.setattr(document_labels, "load_registry", broken)
     batch = live(ledger, config, limit=3)
     assert batch.records_written == 3 and batch.failures == 0
-    assert rows(ledger, "SELECT 1 FROM document_labels") == []
+    # The AskNews signals are a separate pass (M1-368), so only the registry's set is missing.
+    assert rows(ledger, "SELECT 1 FROM document_labels WHERE label_set != 'asknews_signals'") == []

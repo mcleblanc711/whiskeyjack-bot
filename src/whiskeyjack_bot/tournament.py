@@ -1918,7 +1918,9 @@ def run_once(
                 # after every phase of the question and its checkpoints. Never raises.
                 from whiskeyjack_bot.research.document_labels import label_checkpointed_runs
 
-                label_checkpointed_runs(conn, question, now)
+                label_checkpointed_runs(
+                    conn, question, now, artifact_root=config.storage.artifact_root
+                )
             heartbeat["at"] = utcnow().isoformat()
             append(conn, "heartbeat", "worker", heartbeat)
         heartbeat["complete"] = True

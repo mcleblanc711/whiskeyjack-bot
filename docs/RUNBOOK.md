@@ -172,6 +172,7 @@ were written.
 | `reconcile-submission` refused | [L4](#l4--a-live-post-the-ledger-refused-to-record) — the refusal table |
 | `artifact:  NOT WRITTEN -- ...` | [L5](#l5--the-artifact-was-not-written) |
 | ntfy push `whiskeyjack: whiskeyjack-resolutions failed` | [Scheduled ingestion and scoring](#scheduled-ingestion-and-scoring) |
+| ntfy push `whiskeyjack: a posted forecast's question is gone` | [step 6](#6-ingest-resolutions) — Metaculus answers 404 for a post that was never resolved here |
 | ntfy push `whiskeyjack: a live forecast is missing from the ledger` | [L4](#l4--a-live-post-the-ledger-refused-to-record) |
 | ntfy push `whiskeyjack: RESOLUTIONS SCHEDULE STOPPED` | [W1](#w1--resolutions-schedule-stopped) |
 | ntfy push `whiskeyjack: resolutions schedule recovered` | [W1](#w1--resolutions-schedule-stopped) — the condition cleared; nothing to do |
@@ -659,8 +660,21 @@ poll that sees nothing new writes nothing. One line per record, then a count:
 ```
 question 45747  record 0192...  appended  kind resolved  scorable yes  -> resolved
 question 45748  record 0192...  unchanged  kind -  scorable -
-records: 2  failed: 0  withheld: 0
+records: 2  failed: 0  withheld: 0  gone: 0  settled, not due: 0
 ```
+
+**A settled post is read once a week, not every run (M4-810).** Once every record of a post has
+stood on one definitive resolution for 14 days, the post is fetched only in its own six-hour slot
+of the week. The last line counts the records skipped (`settled, not due: N`). To read everything
+now, pass `--full`; `--question-id` always reads its question.
+
+**`gone:` means Metaculus answers 404 for the post (M4-810).** It was deleted, or this account can
+no longer see it. The run still exits `0`, because no re-run can change it. If the forecast was
+from a real tournament and its resolution was never recorded, you also get one push a day,
+`whiskeyjack: a posted forecast's question is gone`: open the post as the bot account and see
+which it is. A 404 counts as `gone:` only when some other post was read in the same run. With none
+read (every post answered 404, or the rest failed or were skipped), it is reported as `failed:`.
+Check the account and `metaculus.base_url` first.
 
 `kind` is one of five, and only `resolved` can ever be scored — `score_events` refuses a row
 for anything else, whatever wrote it:
@@ -777,6 +791,15 @@ uv run whiskeyjack-bot label-documents --config config.yaml
   whose forecast records disagree on the named domains, so the ledger has no one question text
   to match against. Those get a class and no match label.
 - `--dry-run` opens the ledger read-only and reports what a real run would write.
+
+The same command writes **AskNews's own signals** (M1-368): language, country, page rank,
+reporting voice, sentiment and bias, copied from each run's stored artifact under
+`storage.artifact_root`. They are the provider's claims, stored exactly as it sent them. The output's
+`asknews_signals` block counts them:
+- `missing` and `malformed` count values by field. Both are stored as such, never guessed.
+- `unmatched` is documents with no article of the same URL and content hash in the artifact.
+- `artifact_unreadable` is documents whose artifact is lost, damaged or was never kept. They are
+  skipped, and a later run tries them again.
 
 ### 9. The local-source lens (opt-in, collect-only)
 

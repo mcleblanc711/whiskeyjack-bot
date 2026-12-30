@@ -14,6 +14,20 @@ were each forecast is fetched once, and every record reads the same payload obse
 same instant. The fetch goes through the pinned SDK's ``get_question_by_post_id`` (D03),
 whose read retry is kept as shipped -- a GET is idempotent.
 
+**A settled record is re-read weekly, not every run (M4-810).** The platform can re-resolve
+after the fact, so no record leaves the schedule; but refetching every post ever forecast grew
+to 477 GETs and 40 minutes a run, past the unit's timeout. A post whose every record has stood
+on one definitive observation for :data:`SETTLED_AFTER` is fetched in one of the
+:data:`RECHECK_SLOTS` six-hour slots of a week, chosen by its id, and reads ``not_due`` in the
+others. ``full=True`` or a question filter fetches it regardless.
+
+**A deleted post is reported, not failed (M4-810).** Metaculus answers 404 for a post it has
+removed, and no re-run can change that; two deleted test posts kept every run failing, and so
+kept ``score`` from running at all, for twelve days. Such a record reads ``gone``. That reading
+needs a witness: at least one other post must have been read in the same run. Without one a 404
+is as likely to be a wrong base URL or a lost account, and stays a failure.
+:func:`notify_gone` alerts for a tournament forecast that lost its resolution this way.
+
 **Failures are per question.** A post that cannot be fetched or classified, and a record the
 ledger refuses, are reported and skipped; the rest of the run proceeds. ``ingest-resolutions``
 exits non-zero if anything was skipped, so a scheduled run cannot fail quietly.
@@ -30,25 +44,39 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Literal
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from typing import Final, Literal
 
+import requests
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
 from whiskeyjack_bot.lifecycle import (
     LifecycleError,
     ResolutionWriteOutcome,
+    StoredResolution,
     latest_resolution,
     record_resolution_observation,
 )
 from whiskeyjack_bot.notify import emit
-from whiskeyjack_bot.resolution import ResolutionKind
+from whiskeyjack_bot.report import TEST_TOURNAMENTS
+from whiskeyjack_bot.resolution import DEFINITIVE_KINDS, ResolutionKind
 
 # post_id -> the raw post payload, exactly as the API returned it.
 FetchPost = Callable[[int], object]
 
-IngestStatus = Literal["appended", "unchanged", "nothing_to_retract", "failed"]
+IngestStatus = Literal["appended", "unchanged", "nothing_to_retract", "not_due", "gone", "failed"]
+
+# How long a definitive observation must have stood before its post is read weekly instead of
+# every run. The latest change the live ledger holds came 7.3 days after its record's first
+# observation (read 2026-12-30, 414 resolved records); this is twice that.
+SETTLED_AFTER: Final = timedelta(days=14)
+# One week of the schedule's six-hour runs. A settled post is due in the one slot its id picks,
+# so the recheck load is spread evenly and needs no stored state.
+RECHECK_SLOTS: Final = 28
+_SLOT_SECONDS: Final = 6 * 60 * 60
+
+_GONE_DETAIL: Final = "Metaculus no longer has this post (HTTP 404)"
 
 
 class ResolutionFetchError(Exception):
@@ -57,6 +85,10 @@ class ResolutionFetchError(Exception):
     The message never carries the SDK's exception text: ``requests`` and the SDK both put
     URLs, response bodies and headers into theirs.
     """
+
+
+class ResolutionPostGone(ResolutionFetchError):
+    """Metaculus answered 404 for a post: it was deleted, or this account cannot see it."""
 
 
 class ResolutionIngestError(Exception):
@@ -68,7 +100,7 @@ class IngestResult:
     """What happened to one forecast record in one run.
 
     ``detail`` is a message from this package's own sanitized error types, set only when
-    ``status`` is ``failed``; it names rules and fields, never a payload value.
+    ``status`` is ``failed`` or ``gone``; it names rules and fields, never a payload value.
     """
 
     record_id: str
@@ -86,9 +118,13 @@ def ingest_resolutions(
     fetch_post: FetchPost,
     *,
     question_id: int | None = None,
+    full: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> tuple[IngestResult, ...]:
-    """Fetch and record the resolution state of every submitted record, or of one question."""
+    """Fetch and record the resolution state of every submitted record, or of one question.
+
+    ``full`` fetches settled posts too, whatever slot they fall in (M4-810).
+    """
     if question_id is not None and (type(question_id) is not int or question_id < 1):
         raise ResolutionIngestError("question_id must be a positive integer")
     now = clock if clock is not None else _utcnow
@@ -110,7 +146,25 @@ def ingest_resolutions(
             continue
         by_post.setdefault(post_id, []).append((record_id, record_question_id))
 
+    started = now()
+    read_any = False
     for post_id, members in by_post.items():
+        if (
+            question_id is None
+            and not full
+            and not _due(post_id, started)
+            and all(_settled(conn, record_id, started) for record_id, _ in members)
+        ):
+            results.extend(
+                IngestResult(
+                    record_id=record_id,
+                    question_id=record_question_id,
+                    post_id=post_id,
+                    status="not_due",
+                )
+                for record_id, record_question_id in members
+            )
+            continue
         try:
             payload = fetch_post(post_id)
         except ResolutionFetchError as exc:
@@ -120,17 +174,57 @@ def ingest_resolutions(
                         record_id=record_id,
                         question_id=record_question_id,
                         post_id=post_id,
-                        status="failed",
+                        status="gone" if isinstance(exc, ResolutionPostGone) else "failed",
                         detail=str(exc),
                     )
                 )
             continue
+        read_any = True
         observed_at = now()
         for record_id, record_question_id in members:
             results.append(
                 _record_one(conn, record_id, record_question_id, post_id, payload, observed_at)
             )
+    if not read_any:
+        # Nothing was read, so nothing shows the platform was answering for this account.
+        results = [
+            replace(result, status="failed") if result.status == "gone" else result
+            for result in results
+        ]
     return tuple(results)
+
+
+def _due(post_id: int, moment: datetime) -> bool:
+    """Whether a settled post's weekly slot is the one ``moment`` falls in."""
+    return post_id % RECHECK_SLOTS == int(moment.timestamp()) // _SLOT_SECONDS % RECHECK_SLOTS
+
+
+def _settled(conn: sqlite3.Connection, record_id: str, moment: datetime) -> bool:
+    """Whether the record's latest observation is definitive and has stood long enough.
+
+    An observation is appended only when it changes, so the latest row's own time is how long
+    the current answer has stood. ``withheld`` and ``unresolved`` are never settled.
+    """
+    latest = _latest(conn, record_id)
+    if latest is None or latest.kind not in DEFINITIVE_KINDS:
+        return False
+    try:
+        observed = datetime.fromisoformat(latest.observed_at_utc)
+        return moment - observed >= SETTLED_AFTER
+    except (TypeError, ValueError):
+        raise ResolutionIngestError(
+            "a record's latest resolution has an unreadable observation time (detail "
+            "withheld: it can echo stored values)"
+        ) from None
+
+
+def _latest(conn: sqlite3.Connection, record_id: str) -> StoredResolution | None:
+    try:
+        return latest_resolution(conn, record_id)
+    except LifecycleError as exc:
+        raise ResolutionIngestError(
+            f"a record's latest resolution could not be read: {exc}"
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -162,12 +256,7 @@ def withheld_records(
         if result.record_id in seen:
             continue
         seen.add(result.record_id)
-        try:
-            latest = latest_resolution(conn, result.record_id)
-        except LifecycleError as exc:
-            raise ResolutionIngestError(
-                f"a record's latest resolution could not be read: {exc}"
-            ) from None
+        latest = _latest(conn, result.record_id)
         if latest is not None and latest.kind == "withheld":
             found.append(WithheldRecord(record_id=result.record_id, question_id=result.question_id))
     return tuple(found)
@@ -196,6 +285,61 @@ def notify_withheld(found: tuple[WithheldRecord, ...]) -> None:
         )
 
 
+def unresolved_gone_records(
+    conn: sqlite3.Connection, results: tuple[IngestResult, ...]
+) -> tuple[IngestResult, ...]:
+    """The run's ``gone`` tournament records that hold no definitive resolution, in order.
+
+    These are attribution losses: a forecast was posted and its outcome can no longer be read.
+    A record resolved before its post disappeared lost nothing, and one on a Metaculus test
+    area was never going to be scored; neither is worth a daily reminder.
+    """
+    found: list[IngestResult] = []
+    for result in results:
+        if result.status != "gone":
+            continue
+        latest = _latest(conn, result.record_id)
+        if latest is not None and latest.kind in DEFINITIVE_KINDS:
+            continue
+        if _tournament_of(conn, result.record_id) not in TEST_TOURNAMENTS:
+            found.append(result)
+    return tuple(found)
+
+
+def notify_gone(found: tuple[IngestResult, ...]) -> None:
+    """Send one ``resolution_post_gone`` alert per record (M4-810).
+
+    The same contract as :func:`notify_withheld`: ledger identifiers only, throttled per
+    record, and never able to change an exit code.
+    """
+    for entry in found:
+        emit(
+            "resolution_post_gone",
+            subject=entry.record_id,
+            title="whiskeyjack: a posted forecast's question is gone",
+            body=(
+                f"Metaculus answers 404 for a post this account forecast on, so its "
+                f"resolution can no longer be read and the record cannot be scored. "
+                f"record={entry.record_id} question={entry.question_id}. Open the post as "
+                f"the bot account to see whether it was deleted or made private (runbook "
+                f"step 6)."
+            ),
+        )
+
+
+def _tournament_of(conn: sqlite3.Connection, record_id: str) -> str | None:
+    try:
+        row = conn.execute(
+            "SELECT tournament_id FROM forecast_records WHERE record_id = ?", (record_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        raise ResolutionIngestError(
+            "a forecast record's tournament could not be read (detail withheld: a database "
+            "message can echo stored values)"
+        ) from None
+    return row[0] if row is not None and type(row[0]) is str else None
+
+
 def sdk_post_fetcher(client: MetaculusClient) -> FetchPost:
     """Adapt the pinned SDK's ``get_question_by_post_id`` into a :data:`FetchPost`.
 
@@ -211,7 +355,9 @@ def sdk_post_fetcher(client: MetaculusClient) -> FetchPost:
             fetched = client.get_question_by_post_id(
                 post_id, group_question_mode="unpack_subquestions"
             )
-        except Exception:
+        except Exception as exc:
+            if _http_status(exc) == 404:
+                raise ResolutionPostGone(_GONE_DETAIL) from None
             raise ResolutionFetchError(
                 "the Metaculus post could not be fetched or parsed (detail withheld: the "
                 "SDK's message can carry URLs and response content)"
@@ -223,6 +369,19 @@ def sdk_post_fetcher(client: MetaculusClient) -> FetchPost:
         return payload
 
     return fetch
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """The status code of an SDK fetch failure, or ``None``. Reads no text.
+
+    The pinned SDK re-raises ``requests``' ``HTTPError`` as a new one built from a message
+    alone, so the response is on the original, its ``__cause__``.
+    """
+    for error in (exc, exc.__cause__):
+        if isinstance(error, requests.exceptions.HTTPError) and error.response is not None:
+            code = error.response.status_code
+            return code if type(code) is int else None
+    return None
 
 
 def _record_one(
