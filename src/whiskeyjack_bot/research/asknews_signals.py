@@ -16,6 +16,10 @@ labelled.
 the pair the adapter keys its own duplicates on, with its own hash rule. The first article with the
 pair is the one the adapter kept. A document with no such article is counted and gets no label.
 
+**An artifact must name the run it is read for** (review round 1, B1): its envelope's run id,
+question and provider are compared with the ledger's row, because a shared article would match
+another run's artifact by URL and text.
+
 **The artifact is untrusted provider JSON.** Every container is type-checked, and an entry of the
 wrong shape is no article. Errors are :class:`document_labels.DocumentLabellingError` with constant
 messages; no message carries a path, a URL or a value.
@@ -55,7 +59,7 @@ _HASHED_FIELDS: Final = ("full_text", "summary", "eng_title", "title")
 
 
 class SignalArtifactError(DocumentLabellingError):
-    """A run's stored artifact could not be read, so its documents cannot be labelled."""
+    """An artifact this attempt stored could not be read, so its documents are not labelled."""
 
 
 @dataclass
@@ -126,14 +130,24 @@ def articles_by_identity(
     return found
 
 
+@dataclass(frozen=True)
+class _Run:
+    """One AskNews run as the ledger holds it; ``path`` and ``question_id`` are unchecked."""
+
+    run_id: str
+    question_id: object
+    path: object
+
+
 def _label_run(
-    conn: sqlite3.Connection, artifact_root: Path, run_id: str, path: object, *, dry_run: bool
+    conn: sqlite3.Connection, artifact_root: Path, run: _Run, *, dry_run: bool
 ) -> SignalCounts:
+    """Label one run's documents. An artifact that cannot be read is counted, never raised."""
     try:
         rows = conn.execute(
             "SELECT document_id, original_url, content_sha256 FROM research_documents "
             "WHERE retrieval_run_id = ? ORDER BY document_id",
-            (run_id,),
+            (run.run_id,),
         ).fetchall()
         if any(type(value) is not str for row in rows for value in row):
             raise DocumentLabellingError("a stored document row is not of the expected shape")
@@ -147,16 +161,17 @@ def _label_run(
     counts = SignalCounts(documents=len(rows), skipped=len(rows) - len(waiting))
     if not waiting:
         return counts
-    if path is None:
-        # Raw retention is switched off, so no artifact was kept. Configured, not a failure.
+    if type(run.path) is not str or type(run.question_id) is not int:
         counts.artifact_unreadable = len(waiting)
         return counts
-    if type(path) is not str:
-        raise SignalArtifactError("a run's artifact path is not text")
     try:
-        articles = articles_by_identity(read_raw_responses(artifact_root, path))
+        responses = read_raw_responses(
+            artifact_root, run.path, expected_run=(run.run_id, run.question_id, "asknews")
+        )
     except ArtifactError:
-        raise SignalArtifactError("a run's stored artifact could not be read") from None
+        counts.artifact_unreadable = len(waiting)
+        return counts
+    articles = articles_by_identity(responses)
     try:
         # A dry run takes no write lock, so it can run against a read-only connection.
         with nullcontext() if dry_run else transaction(conn):
@@ -183,17 +198,17 @@ def _label_run(
     return counts
 
 
-def _asknews_runs(conn: sqlite3.Connection) -> list[tuple[str, object]]:
+def _asknews_runs(conn: sqlite3.Connection) -> list[_Run]:
     try:
         rows = conn.execute(
-            "SELECT retrieval_run_id, raw_response_path FROM research_runs "
+            "SELECT retrieval_run_id, question_id, raw_response_path FROM research_runs "
             "WHERE provider = 'asknews' ORDER BY retrieval_run_id"
         ).fetchall()
     except sqlite3.Error:
         raise DocumentLabellingError("the stored research runs could not be read") from None
     if any(type(row[0]) is not str for row in rows):
         raise DocumentLabellingError("a stored research run id is not text")
-    return [(row[0], row[1]) for row in rows]
+    return [_Run(*row) for row in rows]
 
 
 def label_runs(
@@ -201,14 +216,20 @@ def label_runs(
 ) -> SignalCounts:
     """Label the documents of the AskNews runs among ``run_ids``; other providers' are ignored.
 
-    One transaction per run. Raises :class:`DocumentLabellingError` for every refusal, an
-    unreadable artifact included; the worker calls this through ``_best_effort``.
+    One transaction per run. Raises :class:`DocumentLabellingError` for every ledger refusal,
+    and, once every run has had its turn, :class:`SignalArtifactError` if one recorded an
+    artifact that could not be read, so the worker (through ``_best_effort``) logs it. A run
+    with no path is not that: raw retention is switched off, which is configured.
     """
     wanted = set(run_ids)
-    total = SignalCounts()
-    for run_id, path in _asknews_runs(conn):
-        if run_id in wanted:
-            total.add(_label_run(conn, artifact_root, run_id, path, dry_run=False))
+    total, lost = SignalCounts(), False
+    for run in _asknews_runs(conn):
+        if run.run_id in wanted:
+            counts = _label_run(conn, artifact_root, run, dry_run=False)
+            lost = lost or (run.path is not None and counts.artifact_unreadable > 0)
+            total.add(counts)
+    if lost:
+        raise SignalArtifactError("a stored artifact of this attempt could not be read")
     return total
 
 
@@ -224,18 +245,6 @@ def backfill(
     if not isinstance(conn, sqlite3.Connection):
         raise DocumentLabellingError("the ledger connection is not a sqlite3 connection")
     total = SignalCounts()
-    for run_id, path in _asknews_runs(conn):
-        try:
-            total.add(_label_run(conn, artifact_root, run_id, path, dry_run=dry_run))
-        except SignalArtifactError:
-            lost = SignalCounts()
-            for (document_id,) in conn.execute(
-                "SELECT document_id FROM research_documents WHERE retrieval_run_id = ?", (run_id,)
-            ).fetchall():
-                lost.documents += 1
-                if _labelled_by(conn, document_id, ASKNEWS_SIGNALS_SET, ASKNEWS_SIGNALS_PROGRAM):
-                    lost.skipped += 1
-                else:
-                    lost.artifact_unreadable += 1
-            total.add(lost)
+    for run in _asknews_runs(conn):
+        total.add(_label_run(conn, artifact_root, run, dry_run=dry_run))
     return total

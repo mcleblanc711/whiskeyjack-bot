@@ -369,6 +369,97 @@ def test_a_lost_artifact_does_not_stop_the_rest_and_a_later_run_repairs_it(
         assert labels(conn, lost) is not None
 
 
+@pytest.mark.parametrize("wrong", ["retrieval_run_id", "question_id", "provider"])
+def test_an_artifact_of_another_run_is_never_read_as_this_one_s(
+    conn: sqlite3.Connection, root: Path, wrong: str
+) -> None:
+    """Review r1, B1. The article matches by URL and text, so only the envelope can tell that
+    these signals were sent to another run. Refused, and the document stays eligible for repair."""
+    (document_id,) = store(conn, root, "run-a", [article(1, country="US")])
+    path = root / "research" / "201" / "run-a.json"
+    body = path.read_text(encoding="utf-8")
+    envelope = json.loads(body)
+    envelope["raw_responses"][0]["as_dicts"][0]["country"] = "GB"
+    envelope[wrong] = {"retrieval_run_id": "run-b", "question_id": 202, "provider": "exa"}[wrong]
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    before = backfill(conn, root, dry_run=True)
+    assert backfill(conn, root).written == 0
+    assert before.unmatched == 0 and before.artifact_unreadable > 0
+    assert labels(conn, document_id) is None
+    path.write_text(body, encoding="utf-8")
+    assert backfill(conn, root).written == 1
+    assert (labels(conn, document_id) or {})["country"] == '"US"'
+
+
+def test_an_artifact_nested_past_the_parser_s_depth_is_counted_and_passed_over(
+    conn: sqlite3.Connection, root: Path
+) -> None:
+    """Review r1, B2. The decoder raises ``RecursionError``, which is not a ``ValueError``."""
+    (deep,) = store(conn, root, "run-a", [article(1)])
+    (kept,) = store(conn, root, "run-b", [article(2)])
+    path = root / "research" / "201" / "run-a.json"
+    text = path.read_text(encoding="utf-8")
+    assert text.count('"Unknown"') == 1
+    path.write_text(text.replace('"Unknown"', "[" * 100_000 + "]" * 100_000), encoding="utf-8")
+    with pytest.raises(RecursionError):
+        json.loads(path.read_text(encoding="utf-8"))
+    counts = backfill(conn, root)
+    assert counts.written == 1 and counts.artifact_unreadable > 0
+    assert labels(conn, deep) is None and labels(conn, kept) is not None
+
+
+def test_a_ledger_read_that_fails_is_this_module_s_error_on_every_query(
+    conn: sqlite3.Connection, root: Path
+) -> None:
+    """Review r1, B3. Each read of the ledger is refused in turn, the recovery path's included."""
+    store(conn, None, "run-a", [article(1)])
+    (root / "research").mkdir(parents=True)
+    conn.execute(
+        "UPDATE research_runs SET raw_response_path = 'research/201/gone.json' "
+        "WHERE retrieval_run_id = 'run-a'"
+    )
+    refused, statement = 0, 0
+    while True:
+        seen = 0
+
+        def refuse(action: int, *_: Any, target: int = statement) -> int:
+            nonlocal seen
+            if action == sqlite3.SQLITE_SELECT:
+                seen += 1
+                if seen == target + 1:
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        # A fresh connection each time: a cached statement is not authorized again.
+        fresh = sqlite3.connect(conn.execute("PRAGMA database_list").fetchone()[2])
+        fresh.set_authorizer(refuse)
+        try:
+            backfill(fresh, root)
+        except DocumentLabellingError as exc:
+            assert exc.__suppress_context__
+            refused += 1
+        else:
+            break
+        finally:
+            fresh.close()
+        statement += 1
+    assert refused >= 3
+
+
+def test_the_worker_is_told_when_an_artifact_it_just_stored_cannot_be_read(
+    conn: sqlite3.Connection, root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The other runs are still labelled, and the poll logs one line."""
+    store(conn, root, "run-a", [article(1)])
+    (kept,) = store(conn, root, "run-b", [article(2)])
+    (root / "research" / "201" / "run-a.json").unlink()
+    question = checkpoint(conn, ["run-a", "run-b"])
+    with caplog.at_level(logging.WARNING):
+        document_labels.label_checkpointed_runs(conn, question, WHEN, artifact_root=root)
+    assert caplog.text.count("SignalArtifactError") == 1
+    assert labels(conn, kept) is not None
+
+
 def test_the_backfill_moves_no_packet_hash_record_hash_or_row(
     conn: sqlite3.Connection, root: Path
 ) -> None:

@@ -19832,6 +19832,22 @@ frozen. They stay in the artifacts, so a version 2 can back-fill them if a quest
 - **The attribution report does not read these labels.** Using them is RQ6 analysis (D63).
 - **Whether page rank or bias predicts anything** is not claimed here.
 
+### Review round 1 — CHANGES REQUESTED on `552e39b`, three findings, all reproduced and fixed
+
+- **B1.** An artifact was read by its stored path without checking which run it says it belongs to.
+  With one URL and text in two runs, a wrong path would have recorded the other run's signals for
+  good. The reader now takes the expected run, question and provider and refuses any other.
+- **B2.** JSON nested past the decoder's depth escaped as `RecursionError`. The shared artifact reader
+  translates it now, for all its callers.
+- **B3.** The back-fill's recovery path re-queried the ledger outside its error boundary. The second
+  queries are gone: the counts were already known.
+- Found while fixing: on the live path one unreadable artifact stopped the attempt's other runs from
+  being labelled. Every run now has its turn, and the failure is logged after.
+
+The observation about duplicate articles was not taken. If the adapter rejected the first of two
+articles with the same URL and text and kept the second, the first one's signals would be stored. The
+reviewer found no input that does this, and neither did the 4,189 live documents.
+
 ### Standing risk — not verifiable offline
 
 - With raw retention off there is no artifact, so there are no signals. Live retention is on.
