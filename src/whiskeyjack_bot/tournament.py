@@ -837,6 +837,8 @@ def acknowledge_comment_absence(
 MAX_COMMENT_REPOSTS: Final = 5
 
 
+# Every field ``complete_comment`` writes on an intent, and no other.
+_INTENT_FIELDS: Final = frozenset({"account_id", "post_id", "text", "is_private", "marker"})
 # The ``operation`` a repeat's witness names, so it cannot be read as the first POST's.
 _REPOST_WITNESS: Final = "comment_repost"
 
@@ -920,9 +922,11 @@ def _repost_refused_comment(
     if len(witnessed) != len(reposts):
         return False
     intent = intents[0]
-    # Round 1, B3: validated before anything is recorded or sent.
+    # Round 1, B3: validated before anything is recorded or sent. The field set is exact
+    # (round 2): an extra field is hashed too, and one holding ``1e999`` cannot be.
     if (
-        type(intent.get("account_id")) is not int
+        set(intent) != _INTENT_FIELDS
+        or type(intent.get("account_id")) is not int
         or type(intent.get("post_id")) is not int
         or type(intent.get("marker")) is not str
         or type(intent.get("text")) is not str

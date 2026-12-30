@@ -19848,6 +19848,18 @@ path (M2-708, M2-711). Nothing in this incident touched it.
 The new tests failed on `48ee6d5` before the fix. Eight mutants of the fix were run. The one that
 ignored the second listing survived at first, and the either-read test now covers both orders.
 
+### Review round 2 — B1 and B2 closed, B3 still open on `1eec14b`, reproduced and fixed
+
+An intent with an extra field holding `1e999` passed the field checks. That is valid JSON to SQLite and
+infinity to Python, so hashing the intent raised a raw `ValueError`. The intent must now have exactly
+the five fields this module writes, each checked, so nothing unhashable can reach the digest. The
+property test could not have found it: it wrote rows through `append`, which refuses such values. It
+inserts raw JSON now.
+
+A sibling found while fixing: JSON nested 999 deep is valid to SQLite and raises `RecursionError` in
+Python's decoder. Both journal readers in `tournament_state` turn that into `StorageFailure` now, for
+every caller.
+
 ### Standing risk — not verifiable offline
 
 That Metaculus's 429 always precedes handling is inferred from what the status means, not measured.

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from hypothesis import find, given
 from hypothesis import strategies as st
@@ -51,13 +53,28 @@ def test_a_comment_is_refused_only_when_every_attempt_was_a_429(history: list[An
             conn.close()
 
 
-JSON = st.recursive(
-    st.one_of(st.none(), st.booleans(), st.integers(-9, 999), st.text(max_size=3)),
+_ANY_JSON = st.recursive(
+    st.one_of(
+        st.none(),
+        st.booleans(),
+        st.integers(-9, 999),
+        st.floats(allow_nan=False),
+        st.text("ab[", max_size=3),
+    ),
     lambda inner: st.one_of(
         st.lists(inner, max_size=2),
-        st.dictionaries(st.sampled_from(["http_status", "text", "marker"]), inner, max_size=3),
+        st.dictionaries(
+            st.sampled_from(["http_status", "text", "marker", "extra"]), inner, max_size=3
+        ),
     ),
     max_leaves=5,
+)
+# Half the time, one extra field: the shape every other check lets through (review round 2).
+JSON = st.one_of(
+    _ANY_JSON,
+    st.fixed_dictionaries(
+        {"extra": st.one_of(st.sampled_from([float("inf"), float("-inf")]), _ANY_JSON)}
+    ),
 )
 
 
@@ -82,7 +99,10 @@ def test_any_stored_history_decides_or_is_refused_and_never_posts(kind: str, sto
     }
     rows: list[tuple[str, Any]] = [("comment_intent", intent)]
     if kind == "comment_intent":
-        rows = [(kind, stored)]
+        # Patched onto a real intent when it can be, so the deeper checks are reached.
+        rows = [(kind, {**intent, **stored} if type(stored) is dict else stored)]
+        if rows == [(kind, intent)]:
+            return
     elif kind == "comment_post_failed" and stored == {"http_status": 429}:
         return
     else:
@@ -98,7 +118,19 @@ def test_any_stored_history_decides_or_is_refused_and_never_posts(kind: str, sto
         conn = connect(path)
         try:
             for name, data in rows:
-                append(conn, name, "rec", data)
+                # Raw, not `append`: the row is one SQLite accepts and the writer would refuse.
+                # `1e999` is how valid JSON spells what Python reads as infinity.
+                conn.execute(
+                    "INSERT INTO tournament_events(event_id,kind,scope,data,created_at_utc) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        uuid4().hex,
+                        name,
+                        "rec",
+                        json.dumps(data).replace("Infinity", "1e999"),
+                        "2026-12-30T00:00:00+00:00",
+                    ),
+                )
             try:
                 posted = whiskeyjack_tournament._repost_refused_comment(
                     conn,
@@ -116,6 +148,10 @@ def test_any_stored_history_decides_or_is_refused_and_never_posts(kind: str, sto
                 assert posted is False
         finally:
             conn.close()
+
+
+def test_the_json_strategy_reaches_an_overflowing_number() -> None:
+    find(JSON, lambda value: type(value) is dict and value.get("extra") == float("inf"))
 
 
 def test_the_strategy_reaches_both_answers() -> None:

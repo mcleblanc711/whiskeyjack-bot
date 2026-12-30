@@ -3617,6 +3617,10 @@ def test_a_restored_backup_that_lost_nothing_may_still_repost(case: Any, tmp_pat
         ("comment_intent", '{"post_id": "1"}'),
         ("comment_intent", '{"marker": 7}'),
         ("comment_intent", '{"is_private": false}'),
+        # Review r2: valid JSON to SQLite, infinity to Python, and a raw ValueError to the digest.
+        ("comment_intent", '{"extra": 1e999}'),
+        ("comment_intent", '{"extra": 1}'),
+        ("comment_intent", '{"account_id": 1e999}'),
     ],
 )
 def test_a_malformed_stored_history_is_refused_before_anything_is_recorded_or_sent(
@@ -3640,10 +3644,27 @@ def test_a_malformed_stored_history_is_refused_before_anything_is_recorded_or_se
     reposts = len(events(conn, "comment_repost", record_id))
     with pytest.raises(StorageFailure) as caught:
         whiskeyjack_tournament.complete_comment(conn, config, platform, record_id)
-    assert "zq7" not in str(caught.value) and caught.value.__suppress_context__ is not None
+    assert "zq7" not in str(caught.value) and caught.value.__cause__ is None
     assert str(caught.value) == "the stored comment history is malformed; nothing posted"
     assert platform.comment_posts == 1
     assert len(events(conn, "comment_repost", record_id)) == reposts
+
+
+@pytest.mark.parametrize("kind", ["comment_intent", "comment_post_failed"])
+def test_a_history_nested_past_the_decoder_is_a_storage_failure(case: Any, kind: str) -> None:
+    """Review r2's sibling: SQLite's JSON depth limit is above what Python's decoder reaches
+    from inside a call stack, and ``RecursionError`` is not a ``ValueError``."""
+    conn, config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    platform.comment_error = None
+    conn.execute("DROP TRIGGER tournament_events_no_update")
+    conn.execute(
+        "UPDATE tournament_events SET data = ? WHERE kind = ?", ("[" * 999 + "]" * 999, kind)
+    )
+    with pytest.raises(StorageFailure) as caught:
+        whiskeyjack_tournament.complete_comment(conn, config, platform, record_id)
+    assert caught.value.__suppress_context__
+    assert platform.comment_posts == 1
 
 
 def test_the_repost_decision_reads_the_complete_listing(case: Any) -> None:
