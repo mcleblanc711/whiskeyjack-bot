@@ -18,11 +18,8 @@ depends on nothing but those four values: not on wall-clock time, process state,
 version's PRNG, or the order documents arrive in. The same spec and record always give the same
 subset and the same shuffle.
 
-**Labellers.** The cluster and publisher-class kinds take a labeller by name. Source clusters are
-M1-321's and publisher classes M1-369's; neither has merged, so the command line registers no
-labeller and refuses those kinds before anything is spent. They are implemented and
-property-tested here against synthetic labellers, so wiring a real one is a registration, not a
-rewrite.
+**Labellers.** The runner registers syndication-v1 (M1-321). Unknown names are refused
+before any spending. Explicit registries allow isolated transform tests.
 """
 
 from __future__ import annotations
@@ -166,7 +163,7 @@ def require_labellers(transform: Transform, labellers: Labellers) -> None:
         raise ExperimentError("a document random subset takes no labeller")
     if name is not None and name not in table:
         raise ExperimentError(
-            f"the arm's labeller is not available in this build; it waits for {_LABELLER_ITEMS}"
+            f"the arm's labeller is not available in this build; check {_LABELLER_ITEMS}"
         )
 
 
@@ -176,7 +173,7 @@ def _clusters(
     labeller = labellers.clusters.get(name)
     if labeller is None:
         raise ExperimentError(
-            f"the arm's labeller is not available in this build; it waits for {_LABELLER_ITEMS}"
+            f"the arm's labeller is not available in this build; check {_LABELLER_ITEMS}"
         )
     try:
         assignment = dict(labeller(documents))
@@ -319,7 +316,7 @@ def apply_transform(
         labeller = labellers.publisher_classes.get(transform.labeller)
         if labeller is None:
             raise ExperimentError(
-                f"the arm's labeller is not available in this build; it waits for {_LABELLER_ITEMS}"
+                f"the arm's labeller is not available in this build; check {_LABELLER_ITEMS}"
             )
         classes = set(transform.classes)
         kept_ids: set[str] = set()

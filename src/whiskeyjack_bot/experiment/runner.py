@@ -77,8 +77,8 @@ from whiskeyjack_bot.experiment.spec import (
     LoadedArmSpec,
     load_arm_prompt,
 )
+from whiskeyjack_bot.experiment.syndication import REPLAY_LABELLERS
 from whiskeyjack_bot.experiment.transforms import (
-    NO_LABELLERS,
     Labellers,
     apply_transform,
     arm_documents,
@@ -235,7 +235,7 @@ def prepare_arm(
     config: AppConfig,
     *,
     files_root: Path | None,
-    labellers: Labellers = NO_LABELLERS,
+    labellers: Labellers = REPLAY_LABELLERS,
 ) -> PreparedArm:
     """Check everything that can be checked before a record is touched, and build the config.
 

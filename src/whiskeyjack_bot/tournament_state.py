@@ -144,7 +144,8 @@ def events(conn: sqlite3.Connection, kind: str, scope: str) -> list[dict[str, An
                 (kind, scope),
             )
         ]
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError, RecursionError):
+        # RecursionError: JSON SQLite calls valid can nest past Python's decoder (M1-380).
         raise StorageFailure("cannot read tournament journal") from None
 
 
@@ -890,7 +891,8 @@ def _journal_rows(conn: sqlite3.Connection, kind: str) -> list[tuple[Any, Any]]:
                 "SELECT scope,data FROM tournament_events WHERE kind=? ORDER BY seq", (kind,)
             )
         ]
-    except (sqlite3.Error, ValueError):
+    except (sqlite3.Error, ValueError, RecursionError):
+        # RecursionError: JSON SQLite calls valid can nest past Python's decoder (M1-380).
         raise StorageFailure("cannot read tournament journal") from None
 
 

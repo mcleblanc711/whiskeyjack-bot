@@ -841,7 +841,7 @@ def test_a_registry_version_past_eighteen_digits_is_read_back_and_ordered(
 
 
 def test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints(
-    conn: sqlite3.Connection, registry_path: Path
+    conn: sqlite3.Connection, registry_path: Path, tmp_path: Path
 ) -> None:
     """The runs are the ones named by checkpoints at this attempt's ``now``: research and lens
     both, and nothing an earlier attempt checkpointed."""
@@ -870,7 +870,7 @@ def test_label_checkpointed_runs_labels_only_this_attempt_s_checkpoints(
         {"at": now.isoformat(), "lens_run_ids": ["run-lens"]},
     )
     counts = document_labels.label_checkpointed_runs(
-        conn, question, now, registry_path=registry_path
+        conn, question, now, artifact_root=tmp_path / "artifacts", registry_path=registry_path
     )
     assert counts is not None and counts.publisher_written == 2
     assert _labels(conn, this_research[0], "publisher_class") is not None

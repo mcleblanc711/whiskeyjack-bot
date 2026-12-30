@@ -206,8 +206,8 @@ def build_parser() -> argparse.ArgumentParser:
         "label-documents",
         help=(
             "write the publisher_class and resolution_source_match labels of every stored "
-            "document (M1-369); append-only, skips what this registry already labelled, "
-            "calls no provider"
+            "document (M1-369), and AskNews's own signals from the stored artifacts (M1-368); "
+            "append-only, skips what is already labelled, calls no provider"
         ),
     )
     label_documents.add_argument("--config", default="config.yaml", type=Path)
@@ -716,6 +716,7 @@ def _run_questions_fetch(args: argparse.Namespace) -> int:
         fetch_open_questions_fixture,
         fetch_open_questions_live,
     )
+    from whiskeyjack_bot.metaculus.client import QuestionIdentityError
     from whiskeyjack_bot.metaculus.snapshots import SnapshotError, save_snapshot
     from whiskeyjack_bot.research.allowlist import AllowlistError
 
@@ -745,7 +746,7 @@ def _run_questions_fetch(args: argparse.Namespace) -> int:
     except MissingCredentialError as exc:
         print(exc)
         return 3
-    except SnapshotError as exc:
+    except (SnapshotError, QuestionIdentityError) as exc:
         print(exc)
         return 2
 
@@ -1124,7 +1125,8 @@ def _run_verify_submission(args: argparse.Namespace) -> int:
 
 
 def _run_label_documents(args: argparse.Namespace) -> int:
-    """Label every stored document under ``publisher_class`` and ``resolution_source_match``.
+    """Label every stored document under ``publisher_class`` and ``resolution_source_match``,
+    and every stored AskNews document under ``asknews_signals`` (M1-368).
 
     The back-fill half of M1-369 (the persist path labels new documents as they are stored).
     Append-only and idempotent: a document this registry already labelled is skipped, so a
@@ -1136,6 +1138,7 @@ def _run_label_documents(args: argparse.Namespace) -> int:
 
     from whiskeyjack_bot.config import ConfigError
     from whiskeyjack_bot.env_verify import EXIT_CONFIG_INVALID, EXIT_ENV_MISSING, EXIT_OK
+    from whiskeyjack_bot.research import asknews_signals
     from whiskeyjack_bot.research.allowlist import AllowlistError
     from whiskeyjack_bot.research.document_labels import DocumentLabellingError, backfill
     from whiskeyjack_bot.research.publishers import PublisherRegistryError, load_registry
@@ -1161,12 +1164,16 @@ def _run_label_documents(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
     try:
         summary = backfill(connection, registry, dry_run=args.dry_run)
+        signals = asknews_signals.backfill(
+            connection, config.storage.artifact_root, dry_run=args.dry_run
+        )
     except DocumentLabellingError as exc:
         print(f"refused: {exc}")
         return EXIT_REFUSED
     finally:
         connection.close()
-    print(json.dumps(dataclasses.asdict(summary), indent=2, sort_keys=True))
+    report = {**dataclasses.asdict(summary), "asknews_signals": signals.as_dict()}
+    print(json.dumps(report, indent=2, sort_keys=True))
     return EXIT_OK
 
 
