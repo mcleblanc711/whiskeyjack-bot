@@ -144,7 +144,7 @@ A comment POST answered with **HTTP 429** is the one failure that is not uncerta
 turned the request away before handling it. The next poll posts it again (M1-380), up to five
 times, one a poll, and records a `comment_repost` first. It does so only while every attempt so
 far was a 429 and a complete listing shows no comment carrying the marker. One timeout, 5xx or
-unrecorded attempt in the history ends it. After the fifth repeat the record stays unresolved and
+unrecorded attempt in the history ends it, and so does restoring a backup taken before a repeat. After the fifth repeat the record stays unresolved and
 the section below applies. Forecast POSTs are never repeated.
 
 ### Acknowledging a comment confirmed absent

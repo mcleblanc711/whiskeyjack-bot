@@ -33,6 +33,7 @@ from whiskeyjack_bot.tournament_state import (
     StorageFailure,
     TournamentError,
     append,
+    events,
     check_storage,
     disable,
     enable,
@@ -3514,6 +3515,135 @@ def test_a_throttled_comment_is_not_reposted_unless_the_list_shows_it_absent(
     assert poll(case)["unresolved"] == 1
     assert platform.comment_posts == 1
     assert _comment_rows(conn, "comment_repost") == []
+
+
+@pytest.mark.parametrize("complete_read", [False, True])
+@pytest.mark.parametrize("shape", ["string_id", "public", "unreadable"])
+def test_a_marker_seen_by_either_read_stops_the_repost(
+    case: Any, shape: str, complete_read: bool
+) -> None:
+    """Review r1, B1. The poll's own read is evidence too: a comment it saw is not unseen
+    because the complete listing that follows comes back empty."""
+    conn, _config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    platform.comment_error = None
+    seen = {
+        "id": "7" if shape == "string_id" else 7,
+        "text": None if shape == "unreadable" else f"[whiskeyjack:{record_id}]",
+        "author": 42,
+        "on_post": 1,
+        "is_private": shape != "public",
+    }
+
+    def disagreeing(post_id: int, account_id: int, *, require_complete: bool = False) -> Any:
+        return [seen] if require_complete is complete_read else []
+
+    platform.list_my_comments = disagreeing
+    assert poll(case)["unresolved"] == 1
+    assert platform.comment_posts == 1
+    assert _comment_rows(conn, "comment_repost") == []
+
+
+@pytest.mark.parametrize("lost", ["timeout", "bound", "killed_before_the_row"])
+def test_a_restored_backup_never_reposts_past_an_attempt_it_lost(
+    case: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    """Review r1, B2. The history lives in the ledger, and a restore rolls the ledger back. Each
+    repeat therefore leaves a witness outside it, and one the restored history lacks ends the
+    reposting: it can neither forget an uncertain attempt nor start the count again."""
+    from whiskeyjack_bot.restore import reconcile_restored
+
+    conn, config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    backup = tmp_path / "backup.sqlite"
+    with sqlite3.connect(backup) as snapshot:
+        conn.backup(snapshot)
+    if lost == "bound":
+        for _ in range(whiskeyjack_tournament.MAX_COMMENT_REPOSTS):
+            poll(case)
+    elif lost == "timeout":
+        platform.comment_error = TimeoutError()
+        poll(case)
+    else:
+        real = whiskeyjack_tournament.append
+
+        def killed(connection: Any, kind: str, scope: str, data: Any) -> str:
+            if kind == "comment_repost":
+                raise KeyboardInterrupt
+            return real(connection, kind, scope, data)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(whiskeyjack_tournament, "append", killed)
+            with pytest.raises(KeyboardInterrupt):
+                poll(case)
+    before = platform.comment_posts
+    platform.comment_error = None
+    with connect(backup) as restored:
+        assert reconcile_restored(restored, config, platform)["imported_witnesses"] >= 1
+        for _ in range(2):
+            assert (
+                whiskeyjack_tournament.complete_comment(restored, config, platform, record_id)
+                is False
+            )
+        assert events(restored, "comment_repost", record_id) == []
+    assert platform.comment_posts == before
+
+
+def test_a_restored_backup_that_lost_nothing_may_still_repost(case: Any, tmp_path: Any) -> None:
+    """The other half: the witness rule closes a lost attempt, not every restored ledger."""
+    conn, config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    poll(case)  # one repeat, refused again, and in the backup with its witness
+    backup = tmp_path / "backup.sqlite"
+    with sqlite3.connect(backup) as snapshot:
+        conn.backup(snapshot)
+    platform.comment_error = None
+    with connect(backup) as restored:
+        assert whiskeyjack_tournament.complete_comment(restored, config, platform, record_id)
+        assert [row["attempt"] for row in events(restored, "comment_repost", record_id)] == [2, 3]
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored"),
+    [
+        ("comment_post_failed", "[]"),
+        ("comment_post_failed", "7"),
+        ("comment_repost", "null"),
+        ("comment_intent", "[]"),
+        ("comment_intent", '{"text": null}'),
+        ("comment_intent", '{"text": 7}'),
+        ("comment_intent", '{"text": "zq7 without its marker"}'),
+        ("comment_intent", '{"account_id": true}'),
+        ("comment_intent", '{"post_id": "1"}'),
+        ("comment_intent", '{"marker": 7}'),
+        ("comment_intent", '{"is_private": false}'),
+    ],
+)
+def test_a_malformed_stored_history_is_refused_before_anything_is_recorded_or_sent(
+    case: Any, kind: str, stored: str
+) -> None:
+    """Review r1, B3. The journal admits any JSON, so a shape it should not hold is refused as
+    ``StorageFailure`` with a constant message, never a raw ``KeyError``."""
+    conn, config, platform, _news, _model = case
+    record_id = _throttled_comment(case)
+    platform.comment_error = None
+    if kind == "comment_repost":
+        append(conn, kind, record_id, {})
+    conn.execute("DROP TRIGGER tournament_events_no_update")
+    if stored.startswith("{"):
+        conn.execute(
+            "UPDATE tournament_events SET data = json_patch(data, ?) WHERE kind = ?",
+            (stored, kind),
+        )
+    else:
+        conn.execute("UPDATE tournament_events SET data = ? WHERE kind = ?", (stored, kind))
+    reposts = len(events(conn, "comment_repost", record_id))
+    with pytest.raises(StorageFailure) as caught:
+        whiskeyjack_tournament.complete_comment(conn, config, platform, record_id)
+    assert "zq7" not in str(caught.value) and caught.value.__suppress_context__ is not None
+    assert str(caught.value) == "the stored comment history is malformed; nothing posted"
+    assert platform.comment_posts == 1
+    assert len(events(conn, "comment_repost", record_id)) == reposts
 
 
 def test_the_repost_decision_reads_the_complete_listing(case: Any) -> None:

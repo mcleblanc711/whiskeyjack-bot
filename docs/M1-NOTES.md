@@ -19782,9 +19782,18 @@ request was not handled, and it is the only status that says so:
 
 ### Decision — two witnesses, not one
 
-The status could be wrong, so the platform is asked too: a listing read with `require_complete`
-(M1-374) must show no comment carrying the marker. As in the acknowledgement, a comment that carries
-the marker but fails the matcher counts as present. An incomplete or failed read stops the repeat.
+The status could be wrong, so the platform is asked too. Both listings must show no comment carrying
+the marker: the one the poll already took, and a second read with `require_complete` (M1-374). As in
+the acknowledgement, a comment that carries the marker but fails the matcher counts as present. An
+incomplete or failed read stops the repeat.
+
+### Decision — each repeat leaves a witness outside the ledger
+
+The rule reads the ledger's history, and restoring a backup rolls that back. So each repeat first
+writes an operation witness, as a forecast POST does, with a copy in `.posting-guard`.
+`reconcile_restored` imports what the backup lacks, unchanged. More witnesses than `comment_repost`
+rows means an attempt whose outcome is lost, and reposting ends for that record. A process killed
+between the witness and the row also ends it, although nothing was sent: the safe direction.
 
 ### Decision — the whole history decides, not the last failure
 
@@ -19799,6 +19808,12 @@ outcome, which closes reposting for good.
 `acknowledge_comment_absence` requires exactly one intent, and the repost sends that intent's stored
 text, so the bytes and the marker are the same on every attempt. The repost row carries the intent's
 digest.
+
+### Decision — a malformed history is a `StorageFailure`
+
+The journal admits any JSON (012), and this path is the first to read these rows' fields. They are
+checked before anything is recorded or sent. A wrong *status* is not malformed: it is not a 429, and
+closes reposting quietly.
 
 ### Deviation
 
@@ -19820,6 +19835,18 @@ path (M2-708, M2-711). Nothing in this incident touched it.
 
 - **The first 429 still fails its own poll** and sends one page. The next poll clears it.
 - **`Retry-After` is not read.** The journal records a status and no header.
+
+### Review round 1 — CHANGES REQUESTED on `48ee6d5`, three findings, all reproduced and fixed
+
+- **B1.** Only the second listing was checked, so a marker the first one showed was forgotten. The
+  two decisions above are the fixes for this and B2.
+- **B2.** Reposts left no external witness, so a restored backup could forget a timed-out repeat and
+  post again, or start the count of five again.
+- **B3.** A malformed stored row escaped as `KeyError` or `AttributeError`, in one case after the
+  `comment_repost` row was written.
+
+The new tests failed on `48ee6d5` before the fix. Eight mutants of the fix were run. The one that
+ignored the second listing survived at first, and the either-read test now covers both orders.
 
 ### Standing risk — not verifiable offline
 

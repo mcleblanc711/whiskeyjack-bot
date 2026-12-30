@@ -837,6 +837,18 @@ def acknowledge_comment_absence(
 MAX_COMMENT_REPOSTS: Final = 5
 
 
+# The ``operation`` a repeat's witness names, so it cannot be read as the first POST's.
+_REPOST_WITNESS: Final = "comment_repost"
+
+
+def _comment_rows(conn: sqlite3.Connection, kind: str, record_id: str) -> list[dict[str, Any]]:
+    """The journal's rows, each an object. 012 admits any JSON, so the shape is checked here."""
+    rows = events(conn, kind, record_id)
+    if any(type(row) is not dict for row in rows):
+        raise StorageFailure("the stored comment history is malformed; nothing posted")
+    return rows
+
+
 def _comment_refused_unprocessed(conn: sqlite3.Connection, record_id: str) -> bool:
     """Whether **every** POST of this comment so far was answered with HTTP 429 (M1-380).
 
@@ -851,10 +863,10 @@ def _comment_refused_unprocessed(conn: sqlite3.Connection, record_id: str) -> bo
         conn, "comment_receipt_missing", record_id
     ):
         return False
-    attempts = len(events(conn, "comment_intent", record_id)) + len(
-        events(conn, "comment_repost", record_id)
+    attempts = len(_comment_rows(conn, "comment_intent", record_id)) + len(
+        _comment_rows(conn, "comment_repost", record_id)
     )
-    failures = events(conn, "comment_post_failed", record_id)
+    failures = _comment_rows(conn, "comment_post_failed", record_id)
     return len(failures) == attempts and all(
         # `type(...) is int`: a stored `429.0` is not a status this module wrote.
         type(failure.get("http_status")) is int and failure["http_status"] == 429
@@ -862,42 +874,77 @@ def _comment_refused_unprocessed(conn: sqlite3.Connection, record_id: str) -> bo
     )
 
 
+def _shows_no_marker(listing: object, marker: str) -> bool:
+    """Whether a listing shows the marked comment absent. One unreadable comment shows nothing."""
+    return type(listing) is list and all(
+        type(item) is dict and type(item.get("text")) is str and marker not in item["text"]
+        for item in listing
+    )
+
+
 def _repost_refused_comment(
-    conn: sqlite3.Connection, poster: Any, record_id: str, *, account_id: int, marker: str
+    conn: sqlite3.Connection,
+    root: Path,
+    poster: Any,
+    record_id: str,
+    *,
+    account_id: int,
+    post_id: int,
+    marker: str,
+    seen: object,
 ) -> bool:
     """Post a comment again after a 429, or refuse. True only when a POST was made (M1-380).
 
-    The status is one witness that nothing was created; the platform is the second. The list
-    is read with ``require_complete`` and any comment carrying the marker refuses, even one the
-    matcher would not accept -- the acknowledgement's rule, for the same reason. The text is
-    the stored intent's, so every attempt sends the same bytes under the same marker.
+    The status is one witness that nothing was created; the platform is the second. **Both**
+    reads must show no comment carrying the marker (review round 1, B1): ``seen``, the listing
+    this poll already took, and a second one read with ``require_complete``. A marker refuses
+    even on a comment the matcher would not accept -- the acknowledgement's rule, for the same
+    reason. The text is the stored intent's, so every attempt sends the same bytes.
+
+    **Each repeat leaves a witness outside the ledger first (round 1, B2).** The rule above
+    reads the ledger's history, and restoring a backup rolls that back. ``reconcile_restored``
+    imports the witnesses the backup lacks, so more witnesses than ``comment_repost`` rows
+    means an attempt whose outcome is lost, and that ends the reposting for good.
     """
-    intents = events(conn, "comment_intent", record_id)
-    reposts = events(conn, "comment_repost", record_id)
+    intents = _comment_rows(conn, "comment_intent", record_id)
+    reposts = _comment_rows(conn, "comment_repost", record_id)
     if len(intents) != 1 or len(reposts) >= MAX_COMMENT_REPOSTS:
         return False
     if not _comment_refused_unprocessed(conn, record_id):
         return False
+    witnessed = [
+        row
+        for row in _comment_rows(conn, "witness", record_id)
+        if row.get("operation") == _REPOST_WITNESS
+    ]
+    if len(witnessed) != len(reposts):
+        return False
     intent = intents[0]
-    if intent["account_id"] != account_id or intent["marker"] != marker:
-        return False
-    listing = poster.list_my_comments(intent["post_id"], account_id, require_complete=True)
-    if type(listing) is not list or any(
-        type(item) is not dict or type(item.get("text")) is not str or marker in item["text"]
-        for item in listing
+    # Round 1, B3: validated before anything is recorded or sent.
+    if (
+        type(intent.get("account_id")) is not int
+        or type(intent.get("post_id")) is not int
+        or type(intent.get("marker")) is not str
+        or type(intent.get("text")) is not str
+        or intent["marker"] not in intent["text"]
+        or intent.get("is_private") is not True
     ):
+        raise StorageFailure("the stored comment history is malformed; nothing posted")
+    if (intent["account_id"], intent["post_id"], intent["marker"]) != (account_id, post_id, marker):
         return False
-    append(
-        conn,
-        "comment_repost",
-        record_id,
-        {
-            "attempt": len(reposts) + 2,
-            "intent_sha256": digest(intent),
-            "comments_listed": len(listing),
-            "at": utcnow().isoformat(),
-        },
-    )
+    if not _shows_no_marker(seen, marker):
+        return False
+    listing = poster.list_my_comments(post_id, account_id, require_complete=True)
+    if not _shows_no_marker(listing, marker):
+        return False
+    attempt = {
+        "attempt": len(reposts) + 2,
+        "intent_sha256": digest(intent),
+        "comments_listed": len(listing),
+        "at": utcnow().isoformat(),
+    }
+    witness(conn, root, record_id, {"operation": _REPOST_WITNESS, **attempt})
+    append(conn, "comment_repost", record_id, attempt)
     _post_comment(conn, poster, record_id, post_id=intent["post_id"], text=intent["text"])
     return True
 
@@ -959,8 +1006,9 @@ def complete_comment(
     account = poster.get_current_user_id()
     require_activation(conn, config, account_id=account, project_id=record.tournament_id)
     marker = f"[whiskeyjack:{record_id}]"
+    seen = poster.list_my_comments(record.post_id, account)
     matches = _matching_comments(
-        poster.list_my_comments(record.post_id, account),
+        seen,
         account_id=account,
         post_id=record.post_id,
         marker=marker,
@@ -991,7 +1039,14 @@ def complete_comment(
         # A missing result in an immediate or delayed GET does not prove no creation, so an
         # uncertain POST is never repeated. A 429 is not uncertain (M1-380).
         if not _repost_refused_comment(
-            conn, poster, record_id, account_id=account, marker=marker
+            conn,
+            config.storage.artifact_root,
+            poster,
+            record_id,
+            account_id=account,
+            post_id=record.post_id,
+            marker=marker,
+            seen=seen,
         ) or _comment_refused_unprocessed(conn, record_id):
             return False
         return complete_comment(conn, config, poster, record_id, allow_post=False)
