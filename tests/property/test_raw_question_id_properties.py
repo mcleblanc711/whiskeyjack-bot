@@ -6,7 +6,6 @@ from typing import Any
 
 from hypothesis import event, find, given
 from hypothesis import strategies as st
-from pydantic import ValidationError
 
 from tests.unit.test_raw_question_ids import fetch, single
 from whiskeyjack_bot.metaculus.client import QuestionIdentityError
@@ -23,12 +22,10 @@ IDS = st.one_of(
 )
 
 
-def outcome(slot: str, value: object) -> Any:
+def outcome(slot: str, route: str, value: object) -> Any:
     payload = single(id=value) if slot == "question" else {**single(), "id": value}
     try:
-        questions = fetch("post", payload)
-    except (ValidationError, TypeError, ValueError):
-        return "sdk refused"
+        questions = fetch(route, payload)
     except QuestionIdentityError as error:
         assert error.__cause__ is None
         assert str(error) == f"a fetched {slot}'s id is not a positive integer"
@@ -37,18 +34,17 @@ def outcome(slot: str, value: object) -> Any:
     return only.question_id if slot == "question" else only.post_id
 
 
-@given(st.sampled_from(["question", "post"]), IDS)
-def test_an_id_is_exact_or_refused(slot: str, value: object) -> None:
-    result = outcome(slot, value)
+@given(st.sampled_from(["question", "post"]), st.sampled_from(["list", "post"]), IDS)
+def test_an_id_is_exact_or_refused(slot: str, route: str, value: object) -> None:
+    result = outcome(slot, route, value)
     event(result if isinstance(result, str) else "accepted")
     if type(value) is int and value > 0:
         assert result == value and type(result) is int
     else:
-        assert result in ("sdk refused", "refused")
+        assert result == "refused"
 
 
 def test_the_strategy_reaches_every_outcome() -> None:
-    for wanted in ("sdk refused", "refused"):
-        find(IDS, lambda value, wanted=wanted: outcome("question", value) == wanted)
-    find(IDS, lambda value: outcome("question", value) == value and type(value) is int)
+    find(IDS, lambda value: outcome("question", "list", value) == "refused")
+    find(IDS, lambda value: outcome("question", "list", value) == value and type(value) is int)
     find(IDS, lambda value: value is True)

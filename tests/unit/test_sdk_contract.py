@@ -101,10 +101,6 @@ THIRD_PARTY_REACHES: dict[tuple[str, str], str] = {
         "the_payload_survives -- drives the real get_question_by_post_id, and a missing "
         "api_json is a ResolutionFetchError there"
     ),
-    ("metaculus/client.py", "api_json"): (
-        "tests/unit/test_raw_question_ids.py::test_valid_payloads_are_unchanged -- drives both real "
-        "fetch methods, and a missing api_json is a QuestionIdentityError there"
-    ),
     # --- forecasting-tools: guarded elsewhere, before this item ---
     ("metaculus/client.py", "__wrapped__"): (
         "metaculus.client._assert_single_post_is_reachable, at import, plus "

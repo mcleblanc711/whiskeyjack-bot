@@ -6,7 +6,6 @@ the defect is in what that parser hands over: its lax integer coercion turns a J
 
 from __future__ import annotations
 
-import copy
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,6 +19,7 @@ from forecasting_tools import MetaculusQuestion
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
 from whiskeyjack_bot.config import validate_config_data
+from whiskeyjack_bot.metaculus import client as client_module
 from whiskeyjack_bot.metaculus.client import (
     QuestionIdentityError,
     build_client,
@@ -159,13 +159,65 @@ def test_an_id_that_is_not_a_positive_integer_is_refused(
     assert caught.value.__cause__ is None and caught.value.__context__ is None
 
 
-@pytest.mark.parametrize("payload", [None, [], {}, {"id": 501}, {"id": 501, "question": None}])
-def test_a_question_with_no_ids_to_check_is_refused(payload: object) -> None:
-    (question,) = fetch("post", single())
-    bare = copy.copy(question)
-    object.__setattr__(bare, "api_json", payload)
+@ROUTES
+@pytest.mark.parametrize("value", [True, 902.0, "902", None], ids=repr)
+@pytest.mark.parametrize("status", ["open", "closed"])
+def test_a_member_the_sdk_would_drop_or_collide_is_still_checked(
+    route: str, value: object, status: str
+) -> None:
+    """The SDK drops a closed member before it returns, and refuses two ids that coerce to one
+    number with its own error. The payload it keeps holds the bad id either way."""
+    payload = group(value, status=status)
+    if value is True:
+        payload["group_of_questions"]["questions"][1]["id"] = 1
+    with pytest.raises(QuestionIdentityError, match="fetched question's id"):
+        fetch(route, payload)
+
+
+def test_a_page_with_one_bad_post_is_refused_whole_and_the_next_page_is_not() -> None:
+    page = [single(), {**single(id=True), "id": 502}, {**single(id=903), "id": 503}]
+
+    def get(url: str, *args: Any, **kwargs: Any) -> Response:
+        return Response({"results": page})
+
+    with platform(single()) as client, pytest.MonkeyPatch.context() as patched:
+        patched.setattr(requests, "get", get)
+        with pytest.raises(QuestionIdentityError) as caught:
+            client.get_all_open_questions_from_tournament(33234)
+        assert caught.value.__cause__ is None and caught.value.__context__ is None
+        page.pop(1)
+        found = client.get_all_open_questions_from_tournament(33234)
+    assert [question.id_of_question for question in found] == [901, 903]
+
+
+@pytest.mark.parametrize(
+    "post",
+    [
+        None,
+        [],
+        {},
+        {"question": {"id": 901}},
+        {"id": 501, "question": {}},
+        {"id": 501, "question": []},
+        {"id": 501, "conditional": {"id": True}},
+        {"id": 501, "group_of_questions": {"questions": [{"id": 901}, None]}},
+    ],
+)
+def test_a_post_with_a_missing_or_misshapen_id_is_refused(post: object) -> None:
     with pytest.raises(QuestionIdentityError):
-        require_exact_ids(bare)
+        require_exact_ids(post)
+
+
+@pytest.mark.parametrize("name", sorted(client_module._EXPECTED_PARSE_PARAMETERS))
+def test_an_sdk_without_the_overridden_methods_fails_the_import_guard(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr(MetaculusClient, name, lambda self, renamed: None)
+    with pytest.raises(client_module.PosterContractError, match=name):
+        client_module._assert_ids_are_checked_before_parsing()
+    monkeypatch.delattr(MetaculusClient, name)
+    with pytest.raises(client_module.PosterContractError, match=name):
+        client_module._assert_ids_are_checked_before_parsing()
 
 
 def test_the_fetch_command_refuses_with_a_sentence(

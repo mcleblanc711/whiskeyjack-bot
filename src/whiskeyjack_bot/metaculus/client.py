@@ -38,6 +38,7 @@ import types
 import weakref
 from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
@@ -53,44 +54,69 @@ class QuestionIdentityError(Exception):
     """Metaculus sent an id that is not a positive integer (M1-379). Carries no value."""
 
 
-def require_exact_ids(question: object) -> None:
-    """Refuse a fetched question whose payload carries a post or question id of another type.
+def require_exact_ids(post: object) -> None:
+    """Refuse a raw post whose own id, or any question's in it, is not a positive integer.
 
     The pinned SDK builds both ids with pydantic's lax integer coercion, so a JSON ``true``
-    arrives as question 1, and nothing on the parsed object can tell. The payload the SDK keeps
-    on it can: group expansion leaves each member's own block under ``question`` too.
+    arrives as question 1, and nothing on the parsed object can tell. Every member of a group is
+    checked, the closed ones too: the whole post is kept in the snapshot.
     """
-    payload = getattr(question, "api_json", None)
-    if type(payload) is not dict:
-        raise QuestionIdentityError("a fetched question carries no payload to check its ids by")
-    for block, message in (
-        (payload, "a fetched post's id is not a positive integer"),
-        (payload.get("question"), "a fetched question's id is not a positive integer"),
-    ):
-        value = block.get("id") if type(block) is dict else None
-        if type(value) is not int or value <= 0:
-            raise QuestionIdentityError(message)
+    if type(post) is not dict:
+        raise QuestionIdentityError("a fetched post is not an object")
+    _require_exact_id(post, "a fetched post's id is not a positive integer")
+    group = post.get("group_of_questions")
+    members = group.get("questions") if type(group) is dict else None
+    alone = [post[key] for key in ("question", "conditional") if post.get(key) is not None]
+    for question in [*alone, *(members if type(members) is list else [])]:
+        _require_exact_id(question, "a fetched question's id is not a positive integer")
+
+
+def _require_exact_id(block: object, message: str) -> None:
+    value = block.get("id") if type(block) is dict else None
+    if type(value) is not int or value <= 0:
+        raise QuestionIdentityError(message)
+
+
+# The refusals met while the SDK parses one page of posts, or None outside a page.
+_PAGE_REFUSALS: ContextVar[list[str] | None] = ContextVar("metaculus_page_refusals", default=None)
 
 
 class ExactIdClient(MetaculusClient):  # type: ignore[misc]
-    """The SDK client, with the raw ids of everything it fetches checked (M1-379).
+    """The SDK client, with every raw id checked before the SDK parses it (M1-379).
 
-    The check follows the SDK's public fetch rather than sitting in its parser on purpose. The
-    list fetch catches whatever parsing one post raises, logs a warning and drops the post, so a
-    refusal in there would be a question missed in silence.
+    Before, because afterwards is too late: by the time a public fetch returns, the SDK has
+    dropped the closed members of a group and refused two ids that coerce to one number.
+
+    The check sits at the one method both fetches parse a post through. The list fetch catches
+    whatever that raises, logs a warning and drops the post, which would be a question missed in
+    silence. So on a page the refusal is noted, and raised once the page is done.
     """
 
-    def get_all_open_questions_from_tournament(self, *args: Any, **kwargs: Any) -> Any:
-        questions = super().get_all_open_questions_from_tournament(*args, **kwargs)
-        for question in questions:
-            require_exact_ids(question)
-        return questions
+    def _post_json_to_questions_while_handling_groups(
+        self, post_json_from_api: Any, group_question_mode: Any
+    ) -> Any:
+        refusals = _PAGE_REFUSALS.get()
+        try:
+            require_exact_ids(post_json_from_api)
+        except QuestionIdentityError as refusal:
+            if refusals is None:
+                raise
+            refusals.append(str(refusal))
+            return []
+        return super()._post_json_to_questions_while_handling_groups(
+            post_json_from_api, group_question_mode
+        )
 
-    def get_question_by_post_id(self, *args: Any, **kwargs: Any) -> Any:
-        fetched = super().get_question_by_post_id(*args, **kwargs)
-        for question in fetched if isinstance(fetched, list) else [fetched]:
-            require_exact_ids(question)
-        return fetched
+    def _get_questions_from_api(self, params: Any, group_question_mode: Any) -> Any:
+        refusals: list[str] = []
+        token = _PAGE_REFUSALS.set(refusals)
+        try:
+            questions = super()._get_questions_from_api(params, group_question_mode)
+        finally:
+            _PAGE_REFUSALS.reset(token)
+        if refusals:
+            raise QuestionIdentityError(refusals[0])
+        return questions
 
 
 def build_client(config: AppConfig) -> MetaculusClient:
@@ -197,6 +223,32 @@ def _assert_single_post_is_reachable() -> None:
 
 
 _assert_single_post_is_reachable()
+
+
+# The two private methods `ExactIdClient` overrides, with the parameters the SDK passes them.
+_EXPECTED_PARSE_PARAMETERS = {
+    "_post_json_to_questions_while_handling_groups": (
+        "self",
+        "post_json_from_api",
+        "group_question_mode",
+    ),
+    "_get_questions_from_api": ("self", "params", "group_question_mode"),
+}
+
+
+def _assert_ids_are_checked_before_parsing() -> None:
+    """Fail at import if the SDK renamed a method `ExactIdClient` overrides: the override would
+    then be dead code, and an unchecked id would pass in silence."""
+    for name, expected in _EXPECTED_PARSE_PARAMETERS.items():
+        method = getattr(MetaculusClient, name, None)
+        if method is None or tuple(inspect.signature(method).parameters) != expected:
+            raise PosterContractError(
+                f"the pinned forecasting-tools MetaculusClient's {name} is missing or takes other "
+                "parameters; raw question ids cannot be checked before it parses them"
+            )
+
+
+_assert_ids_are_checked_before_parsing()
 
 
 # The override window shadows an attribute on the *client*, so the mutual exclusion that

@@ -19905,20 +19905,26 @@ question 1, and the normalizer accepted it. So did `false` (0), `901.0`, `"901"`
 question was affected too: the worker writes its id to the ledger, so a date question sent as `true`
 would have been recorded against question 1.
 
-`build_client` now returns `ExactIdClient`, which checks the raw ids of everything its two public fetch
-methods return. A bad one is a `QuestionIdentityError` with a constant message.
+`build_client` now returns `ExactIdClient`, which checks the raw ids of every post before the SDK
+parses it. A bad one is a `QuestionIdentityError` with a constant message.
 
-### Decision — check after the SDK's fetch, not inside its parser, and why
+### Decision — check at the one method both fetches parse a post through, and why
 
-AC2 says the ids are checked before the SDK parses them. The list fetch catches anything that parsing
-one post raises, logs a warning and drops the post. A refusal there would be a question missed in
-silence, which is worse than the defect. So the check reads the raw payload the SDK keeps on each
-question, straight after the fetch and before any other code sees it. The refused value is the raw one
-either way.
+The first version checked what the two public fetches returned. Review round 1 showed that is too late
+twice, and both reproduced. The SDK drops a group's closed members before it returns, so a closed member
+sent as `true` was accepted and written into the snapshot (B1). And `true` beside a real question 1
+failed the SDK's own uniqueness check first, with its `ValueError` (B2).
+
+So the check sits in an override of `_post_json_to_questions_while_handling_groups`. The list fetch
+catches whatever parsing one post raises, logs a warning and drops the post, and a refusal lost there
+would be a question missed in silence. On a page the refusal is noted instead, and `_get_questions_from_api`
+raises it once the page is done. Both names are private to the SDK, so an import-time guard fails if
+either is renamed or takes other parameters, as `_assert_single_post_is_reachable` does.
 
 ### Decision — one malformed id refuses the whole fetch, and why
 
-It is what `normalize_questions` already does for a malformed record, a `null` id included. The poll
+It is what `normalize_questions` already does for a malformed record, a `null` id included. A missing or
+`null` id used to drop the post with only a warning in the list fetch; it is refused now too. The poll
 fails with the error's class name and the worker's alarm goes off. Skipping the one question would need
 a way to record a question whose id is unknown.
 
@@ -19941,5 +19947,5 @@ The row names booleans. `_safe_int` already calls a non-positive id a defect, so
 ### Standing risk — not verifiable offline
 
 If Metaculus ever sends ids as strings, every poll is refused until this changes. Measured on
-2026-12-30: 1,500 of the 5,560 stored poll snapshots that hold questions, chosen at random, contain
-5,147 questions, and none is refused.
+2026-12-30: 2,500 of the 5,560 stored poll snapshots that hold questions, chosen at random, contain
+8,490 questions, and none is refused. Eight are group members; none is a conditional.
