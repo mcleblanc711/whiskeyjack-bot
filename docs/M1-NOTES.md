@@ -19949,3 +19949,7 @@ The row names booleans. `_safe_int` already calls a non-positive id a defect, so
 If Metaculus ever sends ids as strings, every poll is refused until this changes. Measured on
 2026-12-30: 2,500 of the 5,560 stored poll snapshots that hold questions, chosen at random, contain
 8,490 questions, and none is refused. Eight are group members; none is a conditional.
+
+### Review
+
+Round 1 (`bc9a31c`): two blockers, both fixed. Round 2 (`e320c6d`): APPROVE. Its one observation, the ids nested inside a conditional, is filed as M1-381.
