@@ -19812,3 +19812,7 @@ command's own handler already hid it; the function's boundary did not.
 ### Standing risk — not verifiable offline
 
 The census needs the operator's ledger and artifacts, which are not in the repository.
+
+### Review
+
+Round 1 (`cade708`): CHANGES REQUESTED, one finding, fixed in `a21e149` as described above. Round 2 (`a21e149`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
