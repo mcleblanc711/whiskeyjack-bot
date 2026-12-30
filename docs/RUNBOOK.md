@@ -914,6 +914,10 @@ uv run whiskeyjack-bot experiment run --spec experiments/arms/smoke.json \
   the newest copy of the store and its files. If there is none, start a new store in a new, empty
   directory: its ceiling starts at zero, so count what the old one spent. Never delete witnesses to
   get past the refusal: they are the only record of the spend the store forgot.
+- **Keep copies of a store in another directory.** The first run records the store's file name in
+  `.experiment-store.owner`, and a store with another name is refused there. To move or back up a
+  store, copy the whole directory. If the owner file is missing, the next run writes it again, but only
+  when no other database is in the directory.
 - A missing credential exits 3 before the store is touched. A refused spec, prompt or store
   exits 2 or 4 with the reason.
 - The gate's reason codes: `model_not_in_service`, `open_time_unknown`, `no_checkpoint`,

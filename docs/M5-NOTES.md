@@ -1327,8 +1327,16 @@ One per directory needs no new rule for whose witness is whose: the same check r
 beside one that has bought, and the first store carries on. The operator's real layout already obeys
 it: `data/experiments/arms.sqlite3`, with the M1-414 smoke run in its own subdirectory.
 
-The check alone has one gap. Two new stores started together in an empty directory would both pass,
+The check alone has two gaps. Two new stores started together in an empty directory would both pass,
 both buy, and then refuse each other for good. So a run also holds a lock on the directory.
+
+The second gap is a copy (review round 1, B2). `arms.sqlite3` copied to `arms.db`, or copied with its
+files to `copy.sqlite3`, agrees with every witness. Whichever bought next made the other look restored.
+So the first run records its file name in `.experiment-store.owner`, and only that name may buy.
+
+A store from before this change has no owner recorded. It is claimed on its next run, but only while no
+other SQLite file is in the directory: with a copy there, nothing on disk says which is the original, so
+neither buys until one is moved. The operator's real store is alone in its directory.
 
 ### Decision — refuse, with no repair command, and why
 
@@ -1336,7 +1344,13 @@ The live ledger has `reconcile_restored` because a live record can be checked ag
 replay purchase has no such witness outside this machine. The runbook gives the two ways on: the newest
 copy, or a new store in a new directory.
 
-### Deviation — `check_storage` itself changed by two exception types
+### Deviation — `check_storage` itself changed, for every caller
+
+It listed the witness directories with `Path.glob`, which returns nothing for a directory it may not
+list. An unreadable guard read as "no purchase was ever witnessed" (review round 1, B1; reproduced with
+a directory whose files open but which cannot be listed). `witness_files` now treats only a missing
+directory as empty and raises `StorageFailure` for the rest. The live worker's check had the same hole,
+and so did `reconcile_restored`; both use it.
 
 A witness file nested past the JSON decoder's depth, or holding an id too large for SQLite, left it as
 `RecursionError` or `OverflowError`. Both are `StorageFailure` now, for every caller, the live worker

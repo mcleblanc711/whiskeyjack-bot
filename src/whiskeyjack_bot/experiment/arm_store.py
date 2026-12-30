@@ -33,6 +33,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Final, Literal, get_args
 
+from whiskeyjack_bot.artifacts import write_new_file
 from whiskeyjack_bot.experiment.errors import ExperimentError
 from whiskeyjack_bot.experiment.spec import ArmSpec, canonical_spec_json, parse_arm_spec
 from whiskeyjack_bot.forecast.record import (
@@ -57,6 +58,9 @@ _LEDGER_TABLES: Final = frozenset({"schema_migrations", "forecast_records"})
 
 # One per directory: every store in a directory shares its ``.posting-guard``.
 _DIR_LOCK: Final = ".experiment-store.lock"
+# The file name of the one store that may buy in this directory.
+OWNER_FILE: Final = ".experiment-store.owner"
+_SQLITE_HEADER: Final = b"SQLite format 3\x00"
 
 SampleOutcome = Literal["forecast", "generation_failed", "outcome_unknown"]
 
@@ -348,6 +352,51 @@ def store_lock(path: Path) -> Iterator[None]:
     """
     with _exclusive(path.with_name(path.name + ".lock")), _exclusive(path.with_name(_DIR_LOCK)):
         yield
+
+
+def claim_directory(path: Path) -> None:
+    """Record this store as its directory's one buyer, or refuse because another one is (M5-808).
+
+    Called under :func:`store_lock`, once the store agrees with its witnesses. That check cannot
+    tell a store from a copy of it under another name: both hold every purchase made so far, and
+    whichever bought next would make the other look restored. A directory that has no owner yet is
+    claimed only while no other database is in it, because either could be the copy.
+    """
+    owner = path.with_name(OWNER_FILE)
+    name = os.fsencode(path.name)
+    try:
+        try:
+            recorded: bytes | None = owner.read_bytes()
+        except FileNotFoundError:
+            recorded = None
+        others = recorded is None and any(
+            _is_database(path.with_name(entry))
+            for entry in os.listdir(path.parent)
+            if entry != path.name
+        )
+    except OSError:
+        raise ExperimentError(
+            f"cannot tell whether experiment store {path} owns its directory's spend witnesses"
+        ) from None
+    if others:
+        raise ExperimentError(
+            f"another database is beside experiment store {path}, and nothing records which of "
+            "them the spend witnesses belong to; move the copy to another directory"
+        )
+    if recorded is None:
+        write_new_file(owner, name, what="experiment store owner", error=ExperimentError)
+    elif recorded != name:
+        raise ExperimentError(
+            f"the spend witnesses beside experiment store {path} belong to a store with another "
+            "file name; refusing to buy from a copy"
+        )
+
+
+def _is_database(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    with path.open("rb") as handle:
+        return handle.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER
 
 
 def canonical_json(value: object) -> str:
