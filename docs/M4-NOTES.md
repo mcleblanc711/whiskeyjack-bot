@@ -2111,3 +2111,8 @@ and past six hours the runs would overlap.
   daylight-saving change moves the local schedule an hour and can do the same once.
 - Metaculus might answer 404, not 403, for a post it made private. That is why the alert says to
   look.
+
+### Review
+
+Round 1 **APPROVE** on `ba8f2d5`, no blockers. Its one observation was taken before the merge: the
+runbook described only the all-404 case, and now states the witness rule in full.
