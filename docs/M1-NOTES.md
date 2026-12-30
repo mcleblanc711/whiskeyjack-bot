@@ -19767,6 +19767,63 @@ which is all the evidence shows. The reviewer also reproduced the M1-378 collisi
 (`inclusion_probability=0.8` respelled turns prompt version `0.0.80` into `0.0.800`) on this
 branch. That is M1-378's, next, on its own branch.
 
+## M1-321 — Packet-local syndication and source baseline
+
+**What shipped.** `experiment/syndication.py` assigns every document of a packet a cluster id
+(`syndication-v1`). The replay runner registers it, so an arm may now use cluster subsets, cluster
+removal and `collapse_syndication`. `experiment/source_baseline.py` is a read-only census of the
+replay-eligible packets. The rule, the counts on the live ledger and the command are in
+[SOURCE-BASELINE.md](SOURCE-BASELINE.md). Nothing outside `experiment/` changed.
+
+### Decision — connected components over hash or long title, and why
+
+Two documents join when their content digests are equal, or when their titles are equal after case
+folding and whitespace collapse and are at least 40 characters long. "Same story" has to be
+transitive for a partition to exist, so clusters are the connected components. The lowest numbered
+source id names each one, which makes the result independent of document order.
+
+A digest alone misses most of it: 49 of the 94 packets with a repeat have only a title match. The 40
+characters keep generic short titles from joining unrelated documents. It is a heuristic, and the
+census counts the groups it could have joined wrongly.
+
+### Decision — the census uses the replay gate, not its own query
+
+It reads the same selection and the same fidelity checks as an A0 dry run, so its counts describe
+the packets an arm would replay. The eligible fingerprint in the document says which ones.
+
+### Deviation
+
+- The figures were first taken on 2026-12-15 (328 eligible) and retaken on 2026-12-30 (387). The
+  December 15 figures were reproduced exactly, fingerprint included, by limiting the ledger to
+  resolutions observed by 2026-12-13T12:50Z.
+- The title-group counts were first produced by a check that was not kept. The census prints them now.
+
+### Rejected — fuzzy title or text similarity, and why not
+
+It would need a threshold tuned on the same packets the experiment measures, and it is not
+transitive. A rewrite that escapes both rules is a stated limit instead.
+
+### Deferred (do not read the absence as an omission)
+
+- **Showing clusters to the forecaster** waits for the RQ5 result (AC5, D63).
+- **The live worker and the attribution report** do not use clusters.
+- **A4 is not specified or run.** It needs a priced arm and an owner decision, after the nine widest
+  title groups are read.
+
+### Review round 1 — CHANGES REQUESTED on `cade708`, one finding, reproduced and fixed
+
+**B1.** A `publisher_class` label written by a model, which the labels writer accepts and the report
+refuses, left `census()` as `ReportError`. It is an `ExperimentError` with a constant message now. The
+command's own handler already hid it; the function's boundary did not.
+
+### Standing risk — not verifiable offline
+
+The census needs the operator's ledger and artifacts, which are not in the repository.
+
+### Review
+
+Round 1 (`cade708`): CHANGES REQUESTED, one finding, fixed in `a21e149` as described above. Round 2 (`a21e149`): APPROVE, no blocking findings. The reviewer could not run pytest in its sandbox.
+
 ## M1-414 — the tournament forecaster on GPT-6.3 Astra
 
 **What shipped.**

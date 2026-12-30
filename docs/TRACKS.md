@@ -65,6 +65,7 @@ near zero this time, with no other lane open when it started and one when it mer
 
 | Item | Branch | Worktree | Adds deps? | Migration | Started |
 | --- | --- | --- | --- | --- | --- |
+| M1-321 | feat/m1-321-source-clusters | whiskeyjack-m1-321 | no | none | 2026-12-15 |
 | M2-718 | feat/m2-718-long-option-labels | whiskeyjack-m2-718 | no | none | 2026-12-30 |
 | M1-414 | feat/m1-414-gpt-6-3-astra | whiskeyjack-m1-414 | no | none | 2026-12-12 |
 | M4-810 | feat/m4-810-ingest-deleted-and-settled-posts | whiskeyjack-m4-810 | no | none | 2026-12-30 |

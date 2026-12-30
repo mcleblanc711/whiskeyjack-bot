@@ -1148,3 +1148,105 @@ def test_a_testing_area_record_never_enters_a_replay_arm(
     monkeypatch.undo()
     assert "32977" in report.TEST_TOURNAMENTS
     assert runner.population(live) == ()
+
+
+def test_source_baseline_uses_the_same_gate(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+) -> None:
+    from whiskeyjack_bot.experiment.source_baseline import census
+    from whiskeyjack_bot.experiment.syndication import RULE, clusters
+
+    prepared = prepare_arm(_loaded(case, tmp_path), case.config, files_root=None)
+    assert prepared.labellers.clusters[RULE] is clusters
+    result = census(live, prepared)
+    assert result["selected"] == 1 and result["excluded"] == {}
+    assert result["counts"]["eligible"] == 1
+    assert result["counts"]["documents"] >= result["counts"]["clusters"] > 0
+    assert "https://" not in json.dumps(result)
+    assert census(live, prepared) == result
+    assert live.total_changes == 0
+
+
+def test_a_label_the_report_refuses_reaches_the_census_as_its_own_error(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """Review r1, B1. The labels writer accepts a model's ``publisher_class``; the report's reader
+    refuses it, and the census must refuse the record in this module's own error."""
+    from whiskeyjack_bot.experiment.source_baseline import census
+    from whiskeyjack_bot.labels import Labeller, append_document_labels
+    from whiskeyjack_bot.ledger import connect
+
+    prepared = prepare_arm(_loaded(case, tmp_path), case.config, files_root=None)
+    assert census(live, prepared)["selected"] == 1
+    writable = connect(case.ledger)
+    try:
+        for (document_id,) in writable.execute(
+            "SELECT document_id FROM research_documents"
+        ).fetchall():
+            append_document_labels(
+                writable,
+                document_id=document_id,
+                label_set="publisher_class",
+                label_set_version=1,
+                labels={"class": "wire"},
+                labeller=Labeller.model("zq7-model", "b" * 64),
+            )
+    finally:
+        writable.close()
+    with pytest.raises(ExperimentError) as caught:
+        census(live, prepared)
+    assert str(caught.value) == "a record's recorded sources could not be read"
+    assert caught.value.__suppress_context__
+
+
+def test_the_census_counts_only_title_joins_no_hash_supports() -> None:
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+
+    from whiskeyjack_bot.experiment.source_baseline import _count_title_groups
+    from whiskeyjack_bot.experiment.transforms import ArmDocument
+    from whiskeyjack_bot.forecast.inputs import ForecastDocumentInput
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    def doc(
+        index: int, digest: str, title: str, hours: float | None, provider: str = "exa"
+    ) -> ArmDocument:
+        key, url = f"src-{index:03d}", f"https://example.org/{index}"
+        rendered = ForecastDocumentInput(
+            source_id=key,
+            url=url,
+            title=title,
+            published_at=None if hours is None else start + timedelta(hours=hours),
+            retrieved_at=start,
+            evidence_summary="text",
+            source_type="news",
+            provenance="direct_api",
+        )
+        return ArmDocument(key, provider, "run", url, digest * 64, rendered)  # type: ignore[arg-type]
+
+    long = "A headline of exactly the joining length".ljust(40, "x")
+    assert len(long) == 40
+    counts: Counter[str] = Counter()
+    _count_title_groups(
+        [
+            doc(1, "a", long, 0),
+            doc(2, "b", long.upper(), 73, "asknews"),
+            doc(3, "c", "Same digest twice, which a hash already joins", 0),
+            doc(4, "c", "Same digest twice, which a hash already joins", 99),
+            doc(5, "d", long[:-1], 0),
+            doc(6, "e", long[:-1], 99),
+            doc(7, "f", "An undated copy of a headline long enough to join", None),
+            doc(8, "0", "An undated copy of a headline long enough to join", 1),
+            doc(9, "1", "Exactly one day apart is not over twenty-four hours", 0),
+            doc(10, "2", "Exactly one day apart is not over twenty-four hours", 24),
+        ],
+        counts,
+    )
+    assert {key: n for key, n in counts.items() if n} == {
+        "title_groups": 3,
+        "title_groups_mixed_provider": 1,
+        "title_groups_undated": 1,
+        "title_groups_over_24h": 1,
+        "title_groups_over_72h": 1,
+    }
