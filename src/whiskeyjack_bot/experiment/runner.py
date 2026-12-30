@@ -192,8 +192,15 @@ def require_store_location(store_path: Path, live_path: Path, config: AppConfig)
         live = live_path.resolve()
         live_artifacts = config.storage.artifact_root.resolve()
         files = store_files_dir(store).resolve()
+        linked = store_path.is_symlink()
     except (OSError, RuntimeError, ValueError):
         raise ExperimentError(f"cannot resolve experiment store path {store_path}") from None
+    if linked:
+        # SQLite opens the target, so its guard directory would be the target's while the lock,
+        # the owner and the files would be the link's (M5-808).
+        raise ExperimentError(
+            f"experiment store {store_path} is a symbolic link; give the store's real path"
+        )
     if store == live or store.parent == live.parent:
         raise ExperimentError(
             f"experiment store {store_path} must not be in the live ledger's directory: its "

@@ -1338,6 +1338,11 @@ A store from before this change has no owner recorded. It is claimed on its next
 other SQLite file is in the directory: with a copy there, nothing on disk says which is the original, so
 neither buys until one is moved. The operator's real store is alone in its directory.
 
+A store given as a symbolic link is refused (review round 2). SQLite follows the link, so the guard is in
+the target's directory while the lock, the owner and the `-files` are in the link's. Resolving the path
+instead would look for the files of a store always used through its link in the wrong place, and call it
+restored. A linked directory is fine: everything then resolves together.
+
 ### Decision — refuse, with no repair command, and why
 
 The live ledger has `reconcile_restored` because a live record can be checked against the platform. A

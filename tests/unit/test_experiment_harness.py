@@ -440,6 +440,48 @@ def test_a_copy_beside_its_original_buys_nothing_and_the_original_still_buys(
     assert report.stop_reason == "complete" and endpoint.posts == 2
 
 
+@pytest.mark.parametrize("target", ["copy.sqlite3", "arms.sqlite3", "missing.sqlite3"])
+def test_a_store_reached_through_a_symlink_is_refused_and_the_original_still_buys(
+    case: LiveCase,
+    live: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+) -> None:
+    """SQLite follows the link, so the guard is the target's while the owner and lock are not."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    if target == "copy.sqlite3":
+        own.with_name(target).write_bytes(_checkpointed(own))
+    link = tmp_path / "work" / "copy.sqlite3"
+    link.parent.mkdir()
+    link.symlink_to(own.with_name(target))
+    shutil.copytree(store_files_dir(own), store_files_dir(link))
+    endpoint = OpenRouter(reply_for(case.question))
+    with monkeypatch.context() as patched:
+        _as_store(patched, link)
+        with pytest.raises(ExperimentError, match="symbolic link") as caught:
+            _run(case, live, tmp_path, patched, endpoint=endpoint, samples=2)
+    assert str(link) in str(caught.value) and endpoint.posts == 0
+    assert sorted(p.name for p in link.parent.iterdir()) == ["copy-files", "copy.sqlite3"]
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=2)
+    assert report.stop_reason == "complete"
+
+
+def test_a_store_in_a_symlinked_directory_is_one_store(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the file's own link splits the two: a linked directory holds one lock and one owner."""
+    _, own, _ = _run(case, live, tmp_path, monkeypatch)
+    alias = tmp_path / "alias"
+    alias.symlink_to(own.parent)
+    with monkeypatch.context() as patched:
+        _as_store(patched, alias / own.name)
+        report, _, _ = _run(case, live, tmp_path, patched, samples=2)
+    assert report.stop_reason == "complete"
+    report, _, _ = _run(case, live, tmp_path, monkeypatch, samples=3)
+    assert report.stop_reason == "complete"
+
+
 def test_a_store_from_before_owners_is_claimed_once_no_copy_is_beside_it(
     case: LiveCase, live: sqlite3.Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
