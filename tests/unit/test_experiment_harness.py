@@ -1157,3 +1157,56 @@ def test_source_baseline_uses_the_same_gate(
     assert "https://" not in json.dumps(result)
     assert census(live, prepared) == result
     assert live.total_changes == 0
+
+
+def test_the_census_counts_only_title_joins_no_hash_supports() -> None:
+    from collections import Counter
+    from datetime import datetime, timedelta, timezone
+
+    from whiskeyjack_bot.experiment.source_baseline import _count_title_groups
+    from whiskeyjack_bot.experiment.transforms import ArmDocument
+    from whiskeyjack_bot.forecast.inputs import ForecastDocumentInput
+
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    def doc(
+        index: int, digest: str, title: str, hours: float | None, provider: str = "exa"
+    ) -> ArmDocument:
+        key, url = f"src-{index:03d}", f"https://example.org/{index}"
+        rendered = ForecastDocumentInput(
+            source_id=key,
+            url=url,
+            title=title,
+            published_at=None if hours is None else start + timedelta(hours=hours),
+            retrieved_at=start,
+            evidence_summary="text",
+            source_type="news",
+            provenance="direct_api",
+        )
+        return ArmDocument(key, provider, "run", url, digest * 64, rendered)  # type: ignore[arg-type]
+
+    long = "A headline of exactly the joining length".ljust(40, "x")
+    assert len(long) == 40
+    counts: Counter[str] = Counter()
+    _count_title_groups(
+        [
+            doc(1, "a", long, 0),
+            doc(2, "b", long.upper(), 73, "asknews"),
+            doc(3, "c", "Same digest twice, which a hash already joins", 0),
+            doc(4, "c", "Same digest twice, which a hash already joins", 99),
+            doc(5, "d", long[:-1], 0),
+            doc(6, "e", long[:-1], 99),
+            doc(7, "f", "An undated copy of a headline long enough to join", None),
+            doc(8, "0", "An undated copy of a headline long enough to join", 1),
+            doc(9, "1", "Exactly one day apart is not over twenty-four hours", 0),
+            doc(10, "2", "Exactly one day apart is not over twenty-four hours", 24),
+        ],
+        counts,
+    )
+    assert {key: n for key, n in counts.items() if n} == {
+        "title_groups": 3,
+        "title_groups_mixed_provider": 1,
+        "title_groups_undated": 1,
+        "title_groups_over_24h": 1,
+        "title_groups_over_72h": 1,
+    }

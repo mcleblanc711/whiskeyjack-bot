@@ -11,6 +11,7 @@ import hashlib
 import json
 import sqlite3
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 
@@ -18,12 +19,36 @@ from whiskeyjack_bot.cli import _load_verified_config
 from whiskeyjack_bot.experiment.errors import ExperimentError
 from whiskeyjack_bot.experiment.runner import PreparedArm, _gate, prepare_arm, select
 from whiskeyjack_bot.experiment.spec import load_arm_spec
-from whiskeyjack_bot.experiment.syndication import RULE, clusters
-from whiskeyjack_bot.experiment.transforms import arm_documents
+from whiskeyjack_bot.experiment.syndication import RULE, clusters, joining_title
+from whiskeyjack_bot.experiment.transforms import ArmDocument, arm_documents
 from whiskeyjack_bot.ledger import connect_readonly
 from whiskeyjack_bot.report import read_source_facts
 from whiskeyjack_bot.research.document_labels import match_value
 from whiskeyjack_bot.research.quality import source_domains
+
+
+def _count_title_groups(docs: Sequence[ArmDocument], counts: Counter[str]) -> None:
+    """Count the title joins that no content hash supports: the ones that could be false.
+
+    A group is one packet's documents under one joining title with at least two digests. The
+    publication gap says which to read first; it cannot tell syndication from a revision.
+    """
+    groups: dict[str, list[ArmDocument]] = {}
+    for doc in docs:
+        title = joining_title(doc.rendered.title)
+        if title is not None:
+            groups.setdefault(title, []).append(doc)
+    for group in groups.values():
+        if len({doc.content_sha256 for doc in group}) < 2:
+            continue
+        counts["title_groups"] += 1
+        counts["title_groups_mixed_provider"] += len({doc.provider for doc in group}) > 1
+        times = [d.rendered.published_at for d in group if d.rendered.published_at is not None]
+        counts["title_groups_undated"] += len(times) < len(group)
+        if len(times) > 1:
+            hours = (max(times) - min(times)).total_seconds() / 3600
+            counts["title_groups_over_24h"] += hours > 24
+            counts["title_groups_over_72h"] += hours > 72
 
 
 def census(live: sqlite3.Connection, arm: PreparedArm) -> dict[str, object]:
@@ -52,6 +77,7 @@ def census(live: sqlite3.Connection, arm: PreparedArm) -> dict[str, object]:
         counts["eligible"] += 1
         counts["documents"] += len(docs)
         counts["duplicate_hash_packets"] += len({d.content_sha256 for d in docs}) < len(docs)
+        _count_title_groups(docs, counts)
         sizes = Counter(labels.values())
         counts["clusters"] += len(sizes)
         counts["multi_document_clusters"] += sum(size > 1 for size in sizes.values())

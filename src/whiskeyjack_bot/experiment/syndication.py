@@ -11,6 +11,13 @@ from whiskeyjack_bot.experiment.errors import ExperimentError
 from whiskeyjack_bot.experiment.transforms import ArmDocument, Labellers, id_order
 
 RULE: Final = "syndication-v1"
+_MIN_TITLE: Final = 40
+
+
+def joining_title(title: str | None) -> str | None:
+    """The normalized title that joins documents, or None when it is too short to."""
+    normalized = " ".join((title or "").casefold().split())
+    return normalized if len(normalized) >= _MIN_TITLE else None
 
 
 def clusters(documents: Sequence[ArmDocument]) -> dict[str, str]:
@@ -49,9 +56,9 @@ def clusters(documents: Sequence[ArmDocument]) -> dict[str, str]:
                 raise ExperimentError("invalid source identity, digest or title")
             parent[key] = key
             link(key, ("hash", digest.lower()))
-            normalized = " ".join((title or "").casefold().split())
-            if len(normalized) >= 40:
-                link(key, ("title", normalized))
+            joining = joining_title(title)
+            if joining is not None:
+                link(key, ("title", joining))
         return {key: root(key) for key in sorted(parent, key=id_order)}
     except Exception:
         raise ExperimentError("invalid syndication input") from None
