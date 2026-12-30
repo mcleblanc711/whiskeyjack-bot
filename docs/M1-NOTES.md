@@ -19803,6 +19803,12 @@ transitive. A rewrite that escapes both rules is a stated limit instead.
 - **A4 is not specified or run.** It needs a priced arm and an owner decision, after the nine widest
   title groups are read.
 
+### Review round 1 — CHANGES REQUESTED on `cade708`, one finding, reproduced and fixed
+
+**B1.** A `publisher_class` label written by a model, which the labels writer accepts and the report
+refuses, left `census()` as `ReportError`. It is an `ExperimentError` with a constant message now. The
+command's own handler already hid it; the function's boundary did not.
+
 ### Standing risk — not verifiable offline
 
 The census needs the operator's ledger and artifacts, which are not in the repository.

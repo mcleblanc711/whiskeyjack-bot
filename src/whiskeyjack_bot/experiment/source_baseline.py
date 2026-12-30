@@ -22,7 +22,7 @@ from whiskeyjack_bot.experiment.spec import load_arm_spec
 from whiskeyjack_bot.experiment.syndication import RULE, clusters, joining_title
 from whiskeyjack_bot.experiment.transforms import ArmDocument, arm_documents
 from whiskeyjack_bot.ledger import connect_readonly
-from whiskeyjack_bot.report import read_source_facts
+from whiskeyjack_bot.report import ReportError, read_source_facts
 from whiskeyjack_bot.research.document_labels import match_value
 from whiskeyjack_bot.research.quality import source_domains
 
@@ -68,7 +68,10 @@ def census(live: sqlite3.Connection, arm: PreparedArm) -> dict[str, object]:
             continue
         docs = arm_documents(control.model_input, control.packet)
         labels = clusters(docs)
-        facts = read_source_facts(live, verdict.record_id)
+        try:
+            facts = read_source_facts(live, verdict.record_id)
+        except ReportError:
+            raise ExperimentError("a record's recorded sources could not be read") from None
         if {s.source_id: s.content_sha256 for s in facts.supplied} != {
             d.source_id: d.content_sha256 for d in docs
         }:

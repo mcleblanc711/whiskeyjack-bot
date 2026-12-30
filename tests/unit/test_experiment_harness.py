@@ -1159,6 +1159,38 @@ def test_source_baseline_uses_the_same_gate(
     assert live.total_changes == 0
 
 
+def test_a_label_the_report_refuses_reaches_the_census_as_its_own_error(
+    case: LiveCase, live: sqlite3.Connection, tmp_path: Path
+) -> None:
+    """Review r1, B1. The labels writer accepts a model's ``publisher_class``; the report's reader
+    refuses it, and the census must refuse the record in this module's own error."""
+    from whiskeyjack_bot.experiment.source_baseline import census
+    from whiskeyjack_bot.labels import Labeller, append_document_labels
+    from whiskeyjack_bot.ledger import connect
+
+    prepared = prepare_arm(_loaded(case, tmp_path), case.config, files_root=None)
+    assert census(live, prepared)["selected"] == 1
+    writable = connect(case.ledger)
+    try:
+        for (document_id,) in writable.execute(
+            "SELECT document_id FROM research_documents"
+        ).fetchall():
+            append_document_labels(
+                writable,
+                document_id=document_id,
+                label_set="publisher_class",
+                label_set_version=1,
+                labels={"class": "wire"},
+                labeller=Labeller.model("zq7-model", "b" * 64),
+            )
+    finally:
+        writable.close()
+    with pytest.raises(ExperimentError) as caught:
+        census(live, prepared)
+    assert str(caught.value) == "a record's recorded sources could not be read"
+    assert caught.value.__suppress_context__
+
+
 def test_the_census_counts_only_title_joins_no_hash_supports() -> None:
     from collections import Counter
     from datetime import datetime, timedelta, timezone
